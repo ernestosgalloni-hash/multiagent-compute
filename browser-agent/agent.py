@@ -72,6 +72,7 @@ if _extra.exists():
 
 
 def http(path, body=None, token=None):
+    """Solo para 'pair' (fuera del bucle). Usa la red de Playwright si urllib falla por certificados."""
     request = urllib.request.Request(
         SERVER + path,
         data=json.dumps(body or {}).encode(),
@@ -80,6 +81,15 @@ def http(path, body=None, token=None):
     )
     with urllib.request.urlopen(request, timeout=60) as response:
         return json.loads(response.read())
+
+
+async def api_post(api, path, body, token):
+    # La red de Playwright trae sus propios certificados: evita errores SSL de Python en Windows.
+    response = await api.post(SERVER + path, data=body,
+                              headers={"authorization": "Bearer " + token}, timeout=60000)
+    if not response.ok:
+        raise RuntimeError("HTTP " + str(response.status) + ": " + (await response.text())[:200])
+    return await response.json()
 
 
 def load_token():
@@ -193,10 +203,11 @@ async def serve():
     token = load_token()
     async with async_playwright() as playwright:
         context = await open_browser(playwright, visible=False)
+        api = await playwright.request.new_context()
         print("Agente de navegador listo. Servicios:", ", ".join(SERVICES))
         while True:
             try:
-                job = http("/browser/next", {"services": list(SERVICES)}, token).get("job")
+                job = (await api_post(api, "/browser/next", {"services": list(SERVICES)}, token)).get("job")
             except Exception as error:
                 print("Servidor no disponible:", error)
                 await asyncio.sleep(30)
@@ -207,9 +218,9 @@ async def serve():
             print("Pedido", job["id"], "->", job["service"])
             try:
                 outcome = await run_job(context, job)
-                http("/browser/complete", {"id": job["id"], **outcome}, token)
+                await api_post(api, "/browser/complete", {"id": job["id"], **outcome}, token)
             except Exception as error:
-                http("/browser/complete", {"id": job["id"], "error": str(error)}, token)
+                await api_post(api, "/browser/complete", {"id": job["id"], "error": str(error)}, token)
 
 
 async def login():
