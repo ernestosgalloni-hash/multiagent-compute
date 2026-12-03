@@ -216,11 +216,24 @@ async def serve():
                 await asyncio.sleep(POLL_SECONDS)
                 continue
             print("Pedido", job["id"], "->", job["service"])
-            try:
-                outcome = await run_job(context, job)
-                await api_post(api, "/browser/complete", {"id": job["id"], **outcome}, token)
-            except Exception as error:
-                await api_post(api, "/browser/complete", {"id": job["id"], "error": str(error)}, token)
+            for attempt in range(2):
+                try:
+                    outcome = await run_job(context, job)
+                    await api_post(api, "/browser/complete", {"id": job["id"], **outcome}, token)
+                    break
+                except Exception as error:
+                    closed = "has been closed" in str(error) or "Target closed" in str(error)
+                    if closed and attempt == 0:
+                        # El Chrome del agente se cerró: se reabre y se reintenta el mismo pedido.
+                        print("Chrome se cerró; lo reabro y reintento.")
+                        try:
+                            await context.close()
+                        except Exception:
+                            pass
+                        context = await open_browser(playwright, visible=False)
+                        continue
+                    await api_post(api, "/browser/complete", {"id": job["id"], "error": str(error)}, token)
+                    break
 
 
 async def login():
