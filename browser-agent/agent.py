@@ -30,7 +30,7 @@ MAX_WAIT_SECONDS = 300
 SERVICES = {
     "chatgpt": {
         "url": "https://chatgpt.com/",
-        "input": ["#prompt-textarea", "div[contenteditable='true']", "textarea"],
+        "input": ["div.ProseMirror[contenteditable='true']", "[aria-label*='Preguntar a ChatGPT']", "#prompt-textarea", "div[contenteditable='true']", "textarea"],
         "response": ["[data-message-author-role='assistant']"],
         "busy": ["button[data-testid='stop-button']", "button[aria-label*='Stop']"],
     },
@@ -141,7 +141,12 @@ async def busy(page, selectors):
 
 
 async def text_after_prompt(page, prompt):
-    body = await page.inner_text("body")
+    body = await page.evaluate("""() => {
+        const clone = document.body.cloneNode(true);
+        clone.querySelectorAll('textarea, [contenteditable="true"], button, nav, header, footer, [role="navigation"]')
+             .forEach((e) => e.remove());
+        return clone.innerText;
+    }""")
     anchor = prompt.strip()[:60]
     index = body.rfind(anchor) if anchor else -1
     return (body[index + len(prompt.strip()):] if index >= 0 else "").strip()
@@ -187,6 +192,39 @@ async def collect_images(page, element):
     }""")
 
 
+SEND_BUTTONS = ["button[data-testid='send-button']", "button[aria-label*='Enviar']", "button[aria-label*='Send']",
+                "button[aria-label*='enviar']", "button[type='submit']"]
+
+
+async def box_text(box):
+    try:
+        return (await box.input_value()) if await box.evaluate("e => 'value' in e") else (await box.inner_text())
+    except Exception:
+        return ""
+
+
+async def send_prompt(page, box, prompt):
+    """Escribe con eventos reales (para que la app registre el texto) y confirma que se envió."""
+    await box.click()
+    try:
+        await box.fill(prompt)
+    except Exception:
+        await page.keyboard.insert_text(prompt)
+    if not (await box_text(box)).strip():
+        await page.keyboard.type(prompt[:2000], delay=5)
+    await asyncio.sleep(0.5)
+    await page.keyboard.press("Enter")
+    await asyncio.sleep(2)
+    if prompt.strip()[:40] in await box_text(box):
+        # Enter no envió: uso el botón de enviar.
+        button = await first(page, SEND_BUTTONS, timeout=3000)
+        if button:
+            await button.click()
+            await asyncio.sleep(2)
+    if prompt.strip()[:40] in await box_text(box):
+        raise JobError("Escribí el pedido pero el sitio no lo envió.", await screenshot(page))
+
+
 class JobError(RuntimeError):
     """Error con una captura de pantalla adjunta, para ver qué mostraba el sitio."""
     def __init__(self, message, files):
@@ -212,10 +250,8 @@ async def run_job(context, job):
             raise JobError("No encontré dónde escribir. ¿La sesión de " + job["service"] + " sigue iniciada?",
                            await screenshot(page))
         copies_before = await copy_count(page)
-        await box.click()
-        await page.keyboard.insert_text(job["prompt"])
-        await page.keyboard.press("Enter")
-        await asyncio.sleep(5)
+        await send_prompt(page, box, job["prompt"])
+        await asyncio.sleep(3)
         previous, stable, start = None, 0, time.time()
         while time.time() - start < MAX_WAIT_SECONDS:
             await asyncio.sleep(2)
