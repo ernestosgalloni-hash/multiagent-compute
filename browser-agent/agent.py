@@ -36,7 +36,9 @@ SERVICES = {
     },
     "gemini": {
         "url": "https://gemini.google.com/app",
-        "input": ["rich-textarea div[contenteditable='true']", "div[contenteditable='true']", "textarea"],
+        "input": ["rich-textarea div[contenteditable='true']", "div.ql-editor[contenteditable='true']",
+                  "[aria-label*='Preguntarle']", "[aria-label*='Enter a prompt']", "[role='textbox']",
+                  "div[contenteditable='true']", "textarea"],
         "response": ["model-response", "message-content"],
         "busy": ["button[aria-label*='Stop']", "button[aria-label*='Detener']"],
     },
@@ -112,13 +114,16 @@ async def open_browser(playwright, visible):
 
 
 async def first(page, selectors, timeout=15000):
+    """Primer elemento VISIBLE (de atrás para adelante) que coincida con algún selector."""
     deadline = time.time() + timeout / 1000
     while time.time() < deadline:
         for selector in selectors:
-            element = page.locator(selector).last
             try:
-                if await element.count() and await element.is_visible():
-                    return element
+                matches = page.locator(selector)
+                for i in range(await matches.count() - 1, -1, -1):
+                    element = matches.nth(i)
+                    if await element.is_visible():
+                        return element
             except Exception:
                 pass
         await asyncio.sleep(0.5)
@@ -217,8 +222,8 @@ async def run_job(context, job):
             element, text = await last_response(page, conf, job["prompt"])
             if text and text == previous and not await busy(page, conf["busy"]):
                 stable += 1
-                finished = await copy_count(page) > copies_before
-                if (finished and stable >= 2) or (stable >= 6 and len(text) >= 20):
+                finished = await copy_count(page) > copies_before + 1  # +1: el botón Copiar del propio pedido
+                if (len(text) >= 20 and (stable >= 6 or (finished and stable >= 2))) or stable >= 15:
                     break
             else:
                 stable = 0
