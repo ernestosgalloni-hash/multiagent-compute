@@ -4,23 +4,52 @@ param([Parameter(Mandatory=$true)][string]$Code)
 $ErrorActionPreference = "Stop"
 $dir = Join-Path $env:USERPROFILE ".multiagent-browser"
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
-Invoke-WebRequest "https://raw.githubusercontent.com/ernestosgalloni-hash/multiagent-compute/main/browser-agent/agent.py" -OutFile (Join-Path $dir "agent.py")
-if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
-  winget install -e --id Python.Python.3.12 --accept-source-agreements --accept-package-agreements
-  $env:Path = [Environment]::GetEnvironmentVariable("Path","User") + ";" + [Environment]::GetEnvironmentVariable("Path","Machine")
+$agent = Join-Path $dir "agent.py"
+Invoke-WebRequest "https://raw.githubusercontent.com/ernestosgalloni-hash/multiagent-compute/main/browser-agent/agent.py" -OutFile $agent
+
+function Find-Python {
+  # Ignora el acceso directo falso de la Microsoft Store: busca un python.exe real.
+  $candidates = @(
+    (Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"),
+    (Join-Path $env:LOCALAPPDATA "Programs\Python\Python313\python.exe"),
+    (Join-Path $env:LOCALAPPDATA "Programs\Python\Python311\python.exe"),
+    "C:\Program Files\Python312\python.exe",
+    "C:\Program Files\Python313\python.exe"
+  )
+  foreach ($c in $candidates) { if (Test-Path $c) { return $c } }
+  $py = Get-Command py -ErrorAction SilentlyContinue
+  if ($py) { $p = & py -3 -c "import sys; print(sys.executable)" 2>$null; if ($LASTEXITCODE -eq 0 -and $p) { return $p.Trim() } }
+  return $null
 }
-python -m pip install --user --quiet playwright
-python -m playwright install chromium
-python (Join-Path $dir "agent.py") pair $Code
-$pyw = (Get-Command pythonw).Source
+
+$python = Find-Python
+if (-not $python) {
+  Write-Host "Instalando Python (unos minutos)..."
+  winget install -e --id Python.Python.3.12 --scope user --accept-source-agreements --accept-package-agreements --silent
+  $python = Find-Python
+  if (-not $python) { throw "No se pudo instalar Python. Instalalo desde python.org y volvé a correr este comando." }
+}
+$pythonw = Join-Path (Split-Path $python) "pythonw.exe"
+
+function Run($exe, [string[]]$arguments) {
+  & $exe @arguments
+  if ($LASTEXITCODE -ne 0) { throw ("Falló: " + $exe + " " + ($arguments -join " ")) }
+}
+
+Write-Host "Instalando Playwright..."
+Run $python @("-m", "pip", "install", "--user", "--quiet", "--upgrade", "playwright")
+Run $python @("-m", "playwright", "install", "chromium")
+Run $python @($agent, "pair", $Code)
+
 $startup = [Environment]::GetFolderPath("Startup")
 $shell = New-Object -ComObject WScript.Shell
 $link = $shell.CreateShortcut((Join-Path $startup "Multiagent browser agent.lnk"))
-$link.TargetPath = $pyw
-$link.Arguments = '"' + (Join-Path $dir "agent.py") + '" run'
+$link.TargetPath = $pythonw
+$link.Arguments = '"' + $agent + '" run'
 $link.WorkingDirectory = $dir
 $link.Save()
+
 Write-Host "Listo. Ahora se abre Chrome: iniciá sesión en cada pestaña y cerrá la ventana."
-python (Join-Path $dir "agent.py") login
-Start-Process $pyw -ArgumentList ('"' + (Join-Path $dir "agent.py") + '" run') -WorkingDirectory $dir
+& $python $agent login
+Start-Process $pythonw -ArgumentList ('"' + $agent + '" run') -WorkingDirectory $dir
 Write-Host "El agente ya está corriendo y va a arrancar solo con Windows."
