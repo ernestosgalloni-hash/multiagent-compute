@@ -135,15 +135,32 @@ async def busy(page, selectors):
     return False
 
 
-async def last_response(page, conf, prompt):
-    element = await first(page, conf["response"], timeout=1000)
-    if element:
-        return element, (await element.inner_text()).strip()
-    # Respaldo genérico: todo lo que aparece después del pedido en la página.
+async def text_after_prompt(page, prompt):
     body = await page.inner_text("body")
     anchor = prompt.strip()[:60]
     index = body.rfind(anchor) if anchor else -1
-    return None, (body[index + len(prompt):] if index >= 0 else "").strip()
+    return (body[index + len(prompt.strip()):] if index >= 0 else "").strip()
+
+
+async def last_response(page, conf, prompt):
+    element = await first(page, conf["response"], timeout=1000)
+    text = (await element.inner_text()).strip() if element else ""
+    if len(text) < 40:
+        # El selector agarró una etiqueta de la interfaz ("Pensar", "Fast"): uso lo que apareció tras el pedido.
+        fallback = await text_after_prompt(page, prompt)
+        if len(fallback) > len(text):
+            return element, fallback
+    return element, text
+
+
+COPY_BUTTONS = "button[aria-label*='Copy'], button[aria-label*='Copiar'], button[data-testid*='copy']"
+
+
+async def copy_count(page):
+    try:
+        return await page.locator(COPY_BUTTONS).count()
+    except Exception:
+        return 0
 
 
 async def collect_images(page, element):
@@ -165,6 +182,20 @@ async def collect_images(page, element):
     }""")
 
 
+class JobError(RuntimeError):
+    """Error con una captura de pantalla adjunta, para ver qué mostraba el sitio."""
+    def __init__(self, message, files):
+        super().__init__(message)
+        self.files = files
+
+
+async def screenshot(page):
+    try:
+        return [{"mime": "image/jpeg", "base64": base64.b64encode(await page.screenshot(type="jpeg", quality=50)).decode()}]
+    except Exception:
+        return []
+
+
 async def run_job(context, job):
     conf = SERVICES[job["service"]]
     options = job.get("options") or {}
@@ -173,7 +204,9 @@ async def run_job(context, job):
         await page.goto(options.get("notebookUrl") or conf["url"], wait_until="domcontentloaded", timeout=60000)
         box = await first(page, conf["input"], timeout=30000)
         if box is None:
-            raise RuntimeError("No encontré dónde escribir. ¿La sesión de " + job["service"] + " sigue iniciada?")
+            raise JobError("No encontré dónde escribir. ¿La sesión de " + job["service"] + " sigue iniciada?",
+                           await screenshot(page))
+        copies_before = await copy_count(page)
         await box.click()
         await page.keyboard.insert_text(job["prompt"])
         await page.keyboard.press("Enter")
@@ -184,7 +217,8 @@ async def run_job(context, job):
             element, text = await last_response(page, conf, job["prompt"])
             if text and text == previous and not await busy(page, conf["busy"]):
                 stable += 1
-                if stable >= 3:
+                finished = await copy_count(page) > copies_before
+                if (finished and stable >= 2) or (stable >= 6 and len(text) >= 20):
                     break
             else:
                 stable = 0
@@ -192,7 +226,7 @@ async def run_job(context, job):
         element, text = await last_response(page, conf, job["prompt"])
         files = await collect_images(page, element)
         if not text and not files:
-            raise RuntimeError("El sitio no devolvió respuesta a tiempo.")
+            raise JobError("El sitio no devolvió respuesta a tiempo.", await screenshot(page))
         return {"result": text, "files": files}
     finally:
         await page.close()
@@ -232,7 +266,8 @@ async def serve():
                             pass
                         context = await open_browser(playwright, visible=False)
                         continue
-                    await api_post(api, "/browser/complete", {"id": job["id"], "error": str(error)}, token)
+                    await api_post(api, "/browser/complete", {"id": job["id"], "error": str(error),
+                                                              "files": getattr(error, "files", [])}, token)
                     break
 
 
