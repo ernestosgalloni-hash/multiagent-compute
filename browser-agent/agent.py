@@ -248,6 +248,9 @@ async def run_job(context, job):
     page = await context.new_page()
     try:
         await page.goto(options.get("notebookUrl") or conf["url"], wait_until="domcontentloaded", timeout=60000)
+        await asyncio.sleep(2)
+        for _ in range(2):  # cierra carteles emergentes (bienvenida, novedades) que tapan el cuadro
+            await page.keyboard.press("Escape")
         box = await first(page, conf["input"], timeout=30000)
         if box is None:
             raise JobError("No encontré dónde escribir. ¿La sesión de " + job["service"] + " sigue iniciada?",
@@ -273,6 +276,12 @@ async def run_job(context, job):
         if not text and not files:
             raise JobError("El sitio no devolvió respuesta a tiempo.", await screenshot(page))
         return {"result": text, "files": files}
+    except JobError:
+        raise
+    except Exception as error:
+        if "has been closed" in str(error) or "Target closed" in str(error):
+            raise
+        raise JobError(str(error).splitlines()[0][:300], await screenshot(page))
     finally:
         await page.close()
 
