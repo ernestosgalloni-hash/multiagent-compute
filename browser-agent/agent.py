@@ -179,7 +179,8 @@ async def copy_count(page):
 
 UI_NOISE = re.compile(
     r"puede cometer errores|can make mistakes|terminó de responder|finished responding|"
-    r"arrastrable|draggable|^(Fast|Pensar|Instantáneo|Automático|Chat|Tarea|Hoy|Copiar|Compartir)$",
+    r"arrastrable|draggable|^(Fast|Pensar|Instantáneo|Automático|Chat|Tarea|Hoy|Copiar|Compartir|Thoughts|"
+    r"expand_more|expand_less|more_horiz|more_vert|content_copy|thumb_up|thumb_down|keep_pin|share)$",
     re.IGNORECASE,
 )
 
@@ -202,7 +203,7 @@ async def collect_images(page, element):
             if (!src) continue;
             try {
                 const blob = await (await fetch(src, {credentials: 'include'})).blob();
-                if (blob.size > 1400000) continue;
+                if (blob.size > 20000000) continue;
                 const data = await new Promise((ok) => { const r = new FileReader(); r.onload = () => ok(r.result); r.readAsDataURL(blob); });
                 const [head, b64] = String(data).split(',');
                 out.push({ mime: head.slice(5, head.indexOf(';')) || (isVideo ? 'video/mp4' : 'image/png'), base64: b64 });
