@@ -25,6 +25,7 @@ HOME = Path(os.environ.get("MAC_HOME", Path.home() / ".multiagent-browser"))
 PROFILE = HOME / "profile"
 CONFIG = HOME / "config.json"
 POLL_SECONDS = 5
+STATE_EVERY = 6 * 60 * 60
 MAX_WAIT_SECONDS = 300
 
 # Selectores por servicio. Si un sitio cambia, se edita acá (o en services.json junto al agente).
@@ -312,7 +313,15 @@ async def serve():
         context = await open_browser(playwright, visible=False)
         api = await playwright.request.new_context()
         print("Agente de navegador listo. Servicios:", ", ".join(SERVICES))
+        last_state = 0
         while True:
+            if time.time() - last_state > STATE_EVERY:
+                last_state = time.time()
+                try:
+                    # Copia de las sesiones para el respaldo en la nube cuando la PC esté apagada.
+                    await api_post(api, "/browser/state", {"state": await context.storage_state()}, token)
+                except Exception as error:
+                    print("No se pudo guardar la copia de sesiones:", error)
             try:
                 job = (await api_post(api, "/browser/next", {"services": list(SERVICES)}, token)).get("job")
             except Exception as error:
@@ -344,6 +353,35 @@ async def serve():
                     break
 
 
+async def cloud():
+    """Corre UN pedido en GitHub Actions con las sesiones copiadas de la PC (ticket de un solo uso)."""
+    from playwright.async_api import async_playwright
+    ticket = os.environ["TICKET"]
+    async with async_playwright() as playwright:
+        api = await playwright.request.new_context()
+        response = await api.post(SERVER + "/browser/cloud/start", data={"ticket": ticket}, timeout=60000)
+        payload = await response.json()
+        job, state = payload.get("job"), payload.get("state")
+        if not job or not state:
+            return
+        try:
+            browser = await playwright.chromium.launch(channel="chrome", headless=False,
+                                                       args=["--disable-blink-features=AutomationControlled"],
+                                                       ignore_default_args=["--enable-automation"])
+        except Exception:
+            browser = await playwright.chromium.launch(headless=False)
+        context = await browser.new_context(storage_state=state, viewport={"width": 1280, "height": 900},
+                                            locale="es-AR", timezone_id="America/Argentina/Buenos_Aires")
+        try:
+            outcome = await run_job(context, job)
+            await api.post(SERVER + "/browser/cloud/complete", data={"ticket": ticket, **outcome}, timeout=60000)
+        except Exception as error:
+            await api.post(SERVER + "/browser/cloud/complete",
+                           data={"ticket": ticket, "error": str(error)[:500]}, timeout=60000)
+        finally:
+            await browser.close()
+
+
 async def login():
     from playwright.async_api import async_playwright
     async with async_playwright() as playwright:
@@ -364,6 +402,8 @@ def main():
         HOME.mkdir(parents=True, exist_ok=True)
         CONFIG.write_text(json.dumps({"token": token}))
         print("PC vinculada.")
+    elif command == "cloud":
+        asyncio.run(cloud())
     elif command == "login":
         asyncio.run(login())
     else:
