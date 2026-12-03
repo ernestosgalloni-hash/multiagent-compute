@@ -13,6 +13,7 @@ Uso:
 import asyncio
 import base64
 import json
+import re
 import os
 import sys
 import time
@@ -176,18 +177,35 @@ async def copy_count(page):
         return 0
 
 
+UI_NOISE = re.compile(
+    r"puede cometer errores|can make mistakes|terminó de responder|finished responding|"
+    r"arrastrable|draggable|^(Fast|Pensar|Instantáneo|Automático|Chat|Tarea|Hoy|Copiar|Compartir)$",
+    re.IGNORECASE,
+)
+
+
+def clean(text):
+    lines = [line for line in text.splitlines() if not UI_NOISE.search(line.strip())]
+    return "\n".join(lines).strip()
+
+
 async def collect_images(page, element):
     if element is None:
         return []
     return await element.evaluate("""async (root) => {
         const out = [];
-        for (const img of root.querySelectorAll('img')) {
-            if ((img.naturalWidth || 0) < 256) continue;
+        const media = [...root.querySelectorAll('img, video, video source')];
+        for (const el of media) {
+            const isVideo = el.tagName !== 'IMG';
+            if (!isVideo && (el.naturalWidth || 0) < 256) continue;
+            const src = el.currentSrc || el.src;
+            if (!src) continue;
             try {
-                const blob = await (await fetch(img.src, {credentials: 'include'})).blob();
+                const blob = await (await fetch(src, {credentials: 'include'})).blob();
+                if (blob.size > 1400000) continue;
                 const data = await new Promise((ok) => { const r = new FileReader(); r.onload = () => ok(r.result); r.readAsDataURL(blob); });
                 const [head, b64] = String(data).split(',');
-                out.push({ mime: head.slice(5, head.indexOf(';')) || 'image/png', base64: b64 });
+                out.push({ mime: head.slice(5, head.indexOf(';')) || (isVideo ? 'video/mp4' : 'image/png'), base64: b64 });
             } catch (e) {}
             if (out.length >= 4) break;
         }
@@ -275,7 +293,7 @@ async def run_job(context, job):
         files = await collect_images(page, element)
         if not text and not files:
             raise JobError("El sitio no devolvió respuesta a tiempo.", await screenshot(page))
-        return {"result": text, "files": files}
+        return {"result": clean(text), "files": files}
     except JobError:
         raise
     except Exception as error:
