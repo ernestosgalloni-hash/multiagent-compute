@@ -5,6 +5,16 @@ $ErrorActionPreference = "Stop"
 $dir = Join-Path $env:USERPROFILE ".multiagent-browser"
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $agent = Join-Path $dir "agent.py"
+
+# Vincula la PC primero (el código vence a los 10 minutos y la instalación tarda).
+$config = Join-Path $dir "config.json"
+if (-not (Test-Path $config)) {
+  $pair = Invoke-RestMethod -Method Post -ContentType "application/json" `
+    -Uri "https://multiagent-core-mcp.ernesto-s-galloni.workers.dev/browser/pair" `
+    -Body (@{ code = $Code; name = $env:COMPUTERNAME } | ConvertTo-Json)
+  Set-Content -Path $config -Value (@{ token = $pair.token } | ConvertTo-Json) -Encoding ascii
+  Write-Host "PC vinculada."
+}
 Invoke-WebRequest "https://raw.githubusercontent.com/ernestosgalloni-hash/multiagent-compute/main/browser-agent/agent.py" -OutFile $agent
 
 function Find-Python {
@@ -39,7 +49,6 @@ function Run($exe, [string[]]$arguments) {
 Write-Host "Instalando Playwright..."
 Run $python @("-m", "pip", "install", "--user", "--quiet", "--upgrade", "playwright")
 Run $python @("-m", "playwright", "install", "chromium")
-Run $python @($agent, "pair", $Code)
 
 $startup = [Environment]::GetFolderPath("Startup")
 $shell = New-Object -ComObject WScript.Shell
