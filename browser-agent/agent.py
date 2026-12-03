@@ -1,0 +1,242 @@
+"""
+Agente de navegador de Multiagent Core.
+
+Corre en la PC del usuario con un Chrome propio (perfil separado) donde el usuario inició
+sesión una vez en ChatGPT, Gemini, Grok, Meta AI, Hark y Gemini Notebook. Toma pedidos de la
+cola del servidor, los escribe en el sitio, espera la respuesta y la devuelve (texto e imágenes).
+
+Uso:
+  python agent.py login          abre el Chrome del agente para iniciar sesión en cada servicio
+  python agent.py pair CODIGO    vincula esta PC (el código lo genera browser_pair)
+  python agent.py run            atiende pedidos (lo arranca solo el inicio de Windows)
+"""
+import asyncio
+import base64
+import json
+import os
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+SERVER = os.environ.get("MAC_SERVER", "https://multiagent-core-mcp.ernesto-s-galloni.workers.dev")
+HOME = Path(os.environ.get("MAC_HOME", Path.home() / ".multiagent-browser"))
+PROFILE = HOME / "profile"
+CONFIG = HOME / "config.json"
+POLL_SECONDS = 5
+MAX_WAIT_SECONDS = 300
+
+# Selectores por servicio. Si un sitio cambia, se edita acá (o en services.json junto al agente).
+SERVICES = {
+    "chatgpt": {
+        "url": "https://chatgpt.com/",
+        "input": ["#prompt-textarea", "div[contenteditable='true']", "textarea"],
+        "response": ["[data-message-author-role='assistant']"],
+        "busy": ["button[data-testid='stop-button']", "button[aria-label*='Stop']"],
+    },
+    "gemini": {
+        "url": "https://gemini.google.com/app",
+        "input": ["rich-textarea div[contenteditable='true']", "div[contenteditable='true']", "textarea"],
+        "response": ["model-response", "message-content"],
+        "busy": ["button[aria-label*='Stop']", "button[aria-label*='Detener']"],
+    },
+    "grok": {
+        "url": "https://grok.com/",
+        "input": ["textarea", "div[contenteditable='true']"],
+        "response": ["[class*='response-content']", ".message-bubble"],
+        "busy": ["button[aria-label*='Stop']", "button[aria-label*='Detener']"],
+    },
+    "meta": {
+        "url": "https://www.meta.ai/",
+        "input": ["textarea", "div[contenteditable='true']"],
+        "response": ["[data-testid*='message']", "[role='article']"],
+        "busy": ["[aria-label*='Stop']", "[aria-label*='Detener']"],
+    },
+    "hark": {
+        "url": "https://hark.com/",
+        "input": ["textarea", "div[contenteditable='true']"],
+        "response": ["[data-role='assistant']", "[class*='assistant']"],
+        "busy": ["[aria-label*='Stop']", "[aria-label*='Detener']"],
+    },
+    "notebook": {
+        "url": "https://notebooklm.google.com/",
+        "input": ["textarea", "div[contenteditable='true']"],
+        "response": [".to-user-container", "[class*='response']"],
+        "busy": ["[aria-label*='Stop']", "[aria-label*='Detener']"],
+    },
+}
+_extra = Path(__file__).with_name("services.json")
+if _extra.exists():
+    for name, conf in json.loads(_extra.read_text(encoding="utf-8")).items():
+        SERVICES.setdefault(name, {}).update(conf)
+
+
+def http(path, body=None, token=None):
+    request = urllib.request.Request(
+        SERVER + path,
+        data=json.dumps(body or {}).encode(),
+        headers={"content-type": "application/json", **({"authorization": "Bearer " + token} if token else {})},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return json.loads(response.read())
+
+
+def load_token():
+    if not CONFIG.exists():
+        sys.exit("Esta PC no está vinculada. Ejecutá: python agent.py pair CODIGO")
+    return json.loads(CONFIG.read_text())["token"]
+
+
+async def open_browser(playwright, visible):
+    PROFILE.mkdir(parents=True, exist_ok=True)
+    args = ["--disable-blink-features=AutomationControlled"]
+    if not visible:
+        args.append("--window-position=-2400,-2400")  # fuera de la pantalla: no molesta
+    kwargs = dict(user_data_dir=str(PROFILE), headless=False, args=args,
+                  ignore_default_args=["--enable-automation"], viewport={"width": 1280, "height": 900})
+    try:
+        return await playwright.chromium.launch_persistent_context(channel="chrome", **kwargs)
+    except Exception:
+        return await playwright.chromium.launch_persistent_context(**kwargs)
+
+
+async def first(page, selectors, timeout=15000):
+    deadline = time.time() + timeout / 1000
+    while time.time() < deadline:
+        for selector in selectors:
+            element = page.locator(selector).last
+            try:
+                if await element.count() and await element.is_visible():
+                    return element
+            except Exception:
+                pass
+        await asyncio.sleep(0.5)
+    return None
+
+
+async def busy(page, selectors):
+    for selector in selectors:
+        try:
+            if await page.locator(selector).count():
+                return True
+        except Exception:
+            pass
+    return False
+
+
+async def last_response(page, conf, prompt):
+    element = await first(page, conf["response"], timeout=1000)
+    if element:
+        return element, (await element.inner_text()).strip()
+    # Respaldo genérico: todo lo que aparece después del pedido en la página.
+    body = await page.inner_text("body")
+    anchor = prompt.strip()[:60]
+    index = body.rfind(anchor) if anchor else -1
+    return None, (body[index + len(prompt):] if index >= 0 else "").strip()
+
+
+async def collect_images(page, element):
+    if element is None:
+        return []
+    return await element.evaluate("""async (root) => {
+        const out = [];
+        for (const img of root.querySelectorAll('img')) {
+            if ((img.naturalWidth || 0) < 256) continue;
+            try {
+                const blob = await (await fetch(img.src, {credentials: 'include'})).blob();
+                const data = await new Promise((ok) => { const r = new FileReader(); r.onload = () => ok(r.result); r.readAsDataURL(blob); });
+                const [head, b64] = String(data).split(',');
+                out.push({ mime: head.slice(5, head.indexOf(';')) || 'image/png', base64: b64 });
+            } catch (e) {}
+            if (out.length >= 4) break;
+        }
+        return out;
+    }""")
+
+
+async def run_job(context, job):
+    conf = SERVICES[job["service"]]
+    options = job.get("options") or {}
+    page = await context.new_page()
+    try:
+        await page.goto(options.get("notebookUrl") or conf["url"], wait_until="domcontentloaded", timeout=60000)
+        box = await first(page, conf["input"], timeout=30000)
+        if box is None:
+            raise RuntimeError("No encontré dónde escribir. ¿La sesión de " + job["service"] + " sigue iniciada?")
+        await box.click()
+        await page.keyboard.insert_text(job["prompt"])
+        await page.keyboard.press("Enter")
+        await asyncio.sleep(5)
+        previous, stable, start = None, 0, time.time()
+        while time.time() - start < MAX_WAIT_SECONDS:
+            await asyncio.sleep(2)
+            element, text = await last_response(page, conf, job["prompt"])
+            if text and text == previous and not await busy(page, conf["busy"]):
+                stable += 1
+                if stable >= 3:
+                    break
+            else:
+                stable = 0
+            previous = text
+        element, text = await last_response(page, conf, job["prompt"])
+        files = await collect_images(page, element)
+        if not text and not files:
+            raise RuntimeError("El sitio no devolvió respuesta a tiempo.")
+        return {"result": text, "files": files}
+    finally:
+        await page.close()
+
+
+async def serve():
+    from playwright.async_api import async_playwright
+    token = load_token()
+    async with async_playwright() as playwright:
+        context = await open_browser(playwright, visible=False)
+        print("Agente de navegador listo. Servicios:", ", ".join(SERVICES))
+        while True:
+            try:
+                job = http("/browser/next", {"services": list(SERVICES)}, token).get("job")
+            except Exception as error:
+                print("Servidor no disponible:", error)
+                await asyncio.sleep(30)
+                continue
+            if not job:
+                await asyncio.sleep(POLL_SECONDS)
+                continue
+            print("Pedido", job["id"], "->", job["service"])
+            try:
+                outcome = await run_job(context, job)
+                http("/browser/complete", {"id": job["id"], **outcome}, token)
+            except Exception as error:
+                http("/browser/complete", {"id": job["id"], "error": str(error)}, token)
+
+
+async def login():
+    from playwright.async_api import async_playwright
+    async with async_playwright() as playwright:
+        context = await open_browser(playwright, visible=True)
+        for conf in SERVICES.values():
+            page = await context.new_page()
+            await page.goto(conf["url"])
+        print("Iniciá sesión en cada pestaña y después cerrá la ventana.")
+        await context.wait_for_event("close", timeout=0)
+
+
+def main():
+    command = sys.argv[1] if len(sys.argv) > 1 else "run"
+    if command == "pair":
+        if len(sys.argv) < 3:
+            sys.exit("Uso: python agent.py pair CODIGO")
+        token = http("/browser/pair", {"code": sys.argv[2], "name": os.environ.get("COMPUTERNAME", "pc")})["token"]
+        HOME.mkdir(parents=True, exist_ok=True)
+        CONFIG.write_text(json.dumps({"token": token}))
+        print("PC vinculada.")
+    elif command == "login":
+        asyncio.run(login())
+    else:
+        asyncio.run(serve())
+
+
+if __name__ == "__main__":
+    main()
