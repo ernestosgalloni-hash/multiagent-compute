@@ -37,7 +37,7 @@ SERVICES = {
     "gemini": {
         "url": "https://gemini.google.com/app",
         "input": ["rich-textarea div[contenteditable='true']", "div.ql-editor[contenteditable='true']",
-                  "[aria-label*='Preguntarle']", "[aria-label*='Enter a prompt']", "[role='textbox']",
+                  "[contenteditable='true'][aria-label*='Preguntarle']", "[role='textbox'][contenteditable='true']",
                   "div[contenteditable='true']", "textarea"],
         "response": ["model-response", "message-content"],
         "busy": ["button[aria-label*='Stop']", "button[aria-label*='Detener']"],
@@ -143,23 +143,26 @@ async def busy(page, selectors):
 async def text_after_prompt(page, prompt):
     body = await page.evaluate("""() => {
         const clone = document.body.cloneNode(true);
-        clone.querySelectorAll('textarea, [contenteditable="true"], button, nav, header, footer, [role="navigation"]')
+        clone.querySelectorAll('script, style, noscript, template, svg, iframe, textarea, [contenteditable="true"], ' +
+                               'button, nav, header, footer, aside, [role="navigation"], [aria-hidden="true"]')
              .forEach((e) => e.remove());
         return clone.innerText;
     }""")
     anchor = prompt.strip()[:60]
     index = body.rfind(anchor) if anchor else -1
-    return (body[index + len(prompt.strip()):] if index >= 0 else "").strip()
+    return (body[index + len(prompt.strip()):] if index >= 0 else "").strip()[:20000]
 
 
-async def last_response(page, conf, prompt):
+async def selector_text(page, conf):
     element = await first(page, conf["response"], timeout=1000)
-    text = (await element.inner_text()).strip() if element else ""
-    if len(text) < 40:
-        # El selector agarró una etiqueta de la interfaz ("Pensar", "Fast"): uso lo que apareció tras el pedido.
-        fallback = await text_after_prompt(page, prompt)
-        if len(fallback) > len(text):
-            return element, fallback
+    return element, ((await element.inner_text()).strip() if element else "")
+
+
+async def last_response(page, conf, prompt, before=""):
+    element, text = await selector_text(page, conf)
+    if not text or text == before:
+        # Sin bloque de respuesta propio (o es una etiqueta que ya estaba): lo que apareció tras el pedido.
+        return None, await text_after_prompt(page, prompt)
     return element, text
 
 
@@ -205,9 +208,9 @@ async def box_text(box):
 
 async def send_prompt(page, box, prompt):
     """Escribe con eventos reales (para que la app registre el texto) y confirma que se envió."""
-    await box.click()
+    await box.click(timeout=5000)
     try:
-        await box.fill(prompt)
+        await box.fill(prompt, timeout=5000)
     except Exception:
         await page.keyboard.insert_text(prompt)
     if not (await box_text(box)).strip():
@@ -250,12 +253,13 @@ async def run_job(context, job):
             raise JobError("No encontré dónde escribir. ¿La sesión de " + job["service"] + " sigue iniciada?",
                            await screenshot(page))
         copies_before = await copy_count(page)
+        _, before = await selector_text(page, conf)
         await send_prompt(page, box, job["prompt"])
         await asyncio.sleep(3)
         previous, stable, start = None, 0, time.time()
         while time.time() - start < MAX_WAIT_SECONDS:
             await asyncio.sleep(2)
-            element, text = await last_response(page, conf, job["prompt"])
+            element, text = await last_response(page, conf, job["prompt"], before)
             if text and text == previous and not await busy(page, conf["busy"]):
                 stable += 1
                 finished = await copy_count(page) > copies_before + 1  # +1: el botón Copiar del propio pedido
@@ -264,7 +268,7 @@ async def run_job(context, job):
             else:
                 stable = 0
             previous = text
-        element, text = await last_response(page, conf, job["prompt"])
+        element, text = await last_response(page, conf, job["prompt"], before)
         files = await collect_images(page, element)
         if not text and not files:
             raise JobError("El sitio no devolvió respuesta a tiempo.", await screenshot(page))
