@@ -107,7 +107,7 @@ def http(path, body=None, token=None):
         return json.loads(response.read())
 
 
-CONFIG_KEYS = {"url": str, "input": list, "response": list, "busy": list, "strict": bool}
+CONFIG_KEYS = {"url": str, "input": list, "response": list, "busy": list, "strict": bool, "modelPicker": list}
 
 
 def apply_site_config(config):
@@ -369,6 +369,20 @@ async def run_job(context, job):
         target = options.get("chatUrl") or options.get("notebookUrl") or conf["url"]
         await page.goto(target, wait_until="domcontentloaded", timeout=60000)
         await asyncio.sleep(2)
+        if options.get("model") and conf.get("modelPicker"):
+            # Elige el modelo (p. ej. Haiku o Sonnet en claude.ai) antes de escribir.
+            try:
+                picker = await first(page, conf["modelPicker"], timeout=10000)
+                if picker:
+                    await picker.click(timeout=5000)
+                    await asyncio.sleep(1)
+                    choice = page.get_by_role("menuitem", name=re.compile(options["model"], re.IGNORECASE))
+                    if not await choice.count():
+                        choice = page.get_by_text(re.compile(options["model"], re.IGNORECASE))
+                    await choice.first.click(timeout=5000)
+                    await asyncio.sleep(1)
+            except Exception as error:
+                print("No pude elegir el modelo:", error)
         if "accounts.google.com" in page.url:
             account = page.locator("[data-identifier], [data-email]").first
             if await account.count():
