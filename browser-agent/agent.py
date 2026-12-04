@@ -26,7 +26,7 @@ PROFILE = HOME / "profile"
 CONFIG = HOME / "config.json"
 POLL_SECONDS = 5
 # Subir este número con cada cambio del agente (y LATEST_AGENT_VERSION en el servidor).
-AGENT_VERSION = 9
+AGENT_VERSION = 10
 STATE_EVERY = 6 * 60 * 60
 MAX_WAIT_SECONDS = 300
 
@@ -411,6 +411,46 @@ async def run_colab(context, job):
 
 
 THREAD_PAGES = {}
+DRIVE_ROOT_NAME = "Multiagent Core"
+
+
+def drive_root():
+    """Carpeta "Multiagent Core" dentro de Google Drive para escritorio (G:\\Mi unidad, etc.)."""
+    for letter in "GHIJKLMNOPQRSTUVWXYZDEF":
+        for name in ("Mi unidad", "My Drive"):
+            base = Path(letter + ":\\") / name
+            if base.is_dir():
+                root = base / DRIVE_ROOT_NAME
+                root.mkdir(exist_ok=True)
+                return root
+    return None
+
+
+def safe_name(text, limit=50):
+    text = re.sub(r"[^\w\s-]", "", text, flags=re.UNICODE).strip().lower()
+    return re.sub(r"[\s_-]+", "-", text)[:limit].strip("-") or "archivo"
+
+
+def save_to_drive(job, files):
+    """Guarda las imágenes en Drive (carpeta del proyecto) y devuelve solo sus rutas, sin subir los bytes."""
+    root = drive_root()
+    if root is None or not files:
+        return None
+    options = job.get("options") or {}
+    folder = root / safe_name(options.get("folder") or "general", 40)
+    folder.mkdir(parents=True, exist_ok=True)
+    stem = time.strftime("%Y%m%d-%H%M%S") + "-" + safe_name(job["prompt"], 40)
+    saved = []
+    for i, f in enumerate(files, 1):
+        ext = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif",
+               "video/mp4": "mp4"}.get(f["mime"], f["mime"].split("/")[-1][:5])
+        path = folder / f"{stem}-{i}.{ext}"
+        path.write_bytes(base64.b64decode(f["base64"]))
+        saved.append({"mime": f["mime"], "drivePath": str(path.relative_to(root.parent)).replace("\\", "/")})
+    with open(folder / "indice.jsonl", "a", encoding="utf-8") as index:
+        index.write(json.dumps({"jobId": job["id"], "prompt": job["prompt"],
+                                "files": [x["drivePath"] for x in saved]}, ensure_ascii=False) + "\n")
+    return saved
 
 
 async def run_job(context, job):
@@ -569,6 +609,13 @@ async def serve():
             for attempt in range(2):
                 try:
                     outcome = await run_job(context, job)
+                    try:
+                        in_drive = save_to_drive(job, outcome.get("files"))
+                    except Exception as error:
+                        print("No pude guardar en Drive; subo al servidor:", error)
+                        in_drive = None
+                    if in_drive:
+                        outcome = {**outcome, "files": in_drive}
                     await api_post(api, "/browser/complete", {"id": job["id"], **outcome}, token)
                     break
                 except Exception as error:
