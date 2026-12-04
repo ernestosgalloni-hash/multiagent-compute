@@ -33,9 +33,11 @@ SERVICES = {
     "chatgpt": {
         "url": "https://chatgpt.com/",
         "input": ["div.ProseMirror[contenteditable='true']", "[aria-label*='Preguntar a ChatGPT']", "#prompt-textarea", "div[contenteditable='true']", "textarea"],
-        "response": ["[data-message-author-role='assistant']"],
+        "response": ["[data-markdown-text-style='assistant-message']", "[data-chatgpt-assistant-response]",
+                     "[data-response-body]", "[data-message-author-role='assistant']"],
         "strict": True,
-        "busy": ["button[data-testid='stop-button']", "button[aria-label*='Stop']"],
+        "busy": ["[data-talvt-turn-state]:not([data-talvt-turn-state='complete'])",
+                 "button[data-testid='stop-button']", "button[aria-label*='Stop']", "button[aria-label*='Detener']"],
     },
     "gemini": {
         "url": "https://gemini.google.com/app",
