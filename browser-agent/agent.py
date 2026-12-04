@@ -26,7 +26,7 @@ PROFILE = HOME / "profile"
 CONFIG = HOME / "config.json"
 POLL_SECONDS = 5
 # Subir este número con cada cambio del agente (y LATEST_AGENT_VERSION en el servidor).
-AGENT_VERSION = 3
+AGENT_VERSION = 4
 STATE_EVERY = 6 * 60 * 60
 MAX_WAIT_SECONDS = 300
 
@@ -316,7 +316,8 @@ async def run_colab(context, job):
                         await button.first.click(timeout=3000)
                 except Exception:
                     pass
-            body = await page.inner_text("body")
+            # Solo las salidas de las celdas: el código del cuaderno también contiene estas palabras.
+            body = "\n".join(await page.locator(".output").all_inner_texts())
             if "MAC_DONE" in body:
                 return {"result": "Voz generada en Colab.", "files": []}
             if "MAC_ERROR" in body:
