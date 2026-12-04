@@ -304,7 +304,10 @@ async def run_job(context, job):
         files = await collect_images(page, element)
         if not text and not files:
             raise JobError("El sitio no devolvió respuesta a tiempo.", await screenshot(page))
-        return {"result": clean(text), "files": files}
+        result = clean(text)
+        if not result and not files:
+            raise JobError("La respuesta quedó vacía (solo había texto de la interfaz).", await screenshot(page))
+        return {"result": result, "files": files}
     except JobError:
         raise
     except Exception as error:
@@ -386,7 +389,8 @@ async def cloud():
             await api.post(SERVER + "/browser/cloud/complete", data={"ticket": ticket, **outcome}, timeout=60000)
         except Exception as error:
             await api.post(SERVER + "/browser/cloud/complete",
-                           data={"ticket": ticket, "error": str(error)[:500]}, timeout=60000)
+                           data={"ticket": ticket, "error": str(error)[:500], "files": getattr(error, "files", [])},
+                           timeout=60000)
         finally:
             await browser.close()
 
