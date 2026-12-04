@@ -26,7 +26,7 @@ PROFILE = HOME / "profile"
 CONFIG = HOME / "config.json"
 POLL_SECONDS = 5
 # Subir este número con cada cambio del agente (y LATEST_AGENT_VERSION en el servidor).
-AGENT_VERSION = 6
+AGENT_VERSION = 7
 STATE_EVERY = 6 * 60 * 60
 MAX_WAIT_SECONDS = 300
 
@@ -96,6 +96,20 @@ def http(path, body=None, token=None):
     )
     with urllib.request.urlopen(request, timeout=60) as response:
         return json.loads(response.read())
+
+
+CONFIG_KEYS = {"url": str, "input": list, "response": list, "busy": list, "strict": bool}
+
+
+def apply_site_config(config):
+    """Aplica selectores servidos por el servidor (solo datos: direcciones y selectores, nunca código)."""
+    for name, conf in (config or {}).items():
+        if name not in SERVICES or not isinstance(conf, dict):
+            continue
+        for key, kind in CONFIG_KEYS.items():
+            value = conf.get(key)
+            if isinstance(value, kind) and (kind is not list or all(isinstance(v, str) for v in value)):
+                SERVICES[name][key] = value
 
 
 async def api_post(api, path, body, token):
@@ -437,6 +451,10 @@ async def serve():
                 await asyncio.sleep(POLL_SECONDS)
                 continue
             print("Pedido", job["id"], "->", job["service"])
+            try:
+                apply_site_config((await api_post(api, "/browser/config", {}, token)).get("services"))
+            except Exception as error:
+                print("Sin configuración del servidor; uso la local:", error)
             for attempt in range(2):
                 try:
                     outcome = await run_job(context, job)
@@ -467,6 +485,11 @@ async def cloud():
         response = await api.post(SERVER + "/browser/cloud/start", data={"ticket": ticket}, timeout=60000)
         payload = await response.json()
         job, state = payload.get("job"), payload.get("state")
+        try:
+            config = await api.post(SERVER + "/browser/cloud/config", data={"ticket": ticket}, timeout=30000)
+            apply_site_config((await config.json()).get("services"))
+        except Exception:
+            pass
         if not job or not state:
             return
         try:
