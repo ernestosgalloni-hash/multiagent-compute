@@ -293,6 +293,15 @@ async def run_job(context, job):
                 await account.click()
                 await page.wait_for_load_state("domcontentloaded")
                 await asyncio.sleep(4)
+        for label in ("Rechazarlas todas", "Rechazar todas", "Rechazar todo", "Reject all", "Decline"):
+            # Cartel de cookies: se elige la opción que rechaza las no esenciales.
+            try:
+                button = page.get_by_role("button", name=label)
+                if await button.count():
+                    await button.first.click(timeout=3000)
+                    break
+            except Exception:
+                pass
         for _ in range(2):  # cierra carteles emergentes (bienvenida, novedades) que tapan el cuadro
             await page.keyboard.press("Escape")
         box = await first(page, conf["input"], timeout=30000)
