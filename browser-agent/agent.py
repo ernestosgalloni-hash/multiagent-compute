@@ -34,6 +34,7 @@ SERVICES = {
         "url": "https://chatgpt.com/",
         "input": ["div.ProseMirror[contenteditable='true']", "[aria-label*='Preguntar a ChatGPT']", "#prompt-textarea", "div[contenteditable='true']", "textarea"],
         "response": ["[data-message-author-role='assistant']"],
+        "strict": True,
         "busy": ["button[data-testid='stop-button']", "button[aria-label*='Stop']"],
     },
     "gemini": {
@@ -228,7 +229,13 @@ async def box_text(box):
 
 async def send_prompt(page, box, prompt):
     """Escribe con eventos reales (para que la app registre el texto) y confirma que se envió."""
-    await box.click(timeout=5000)
+    try:
+        await box.click(timeout=5000)
+    except Exception:
+        try:
+            await box.click(timeout=3000, force=True)
+        except Exception:
+            await box.focus()
     try:
         await box.fill(prompt, timeout=5000)
     except Exception:
@@ -292,6 +299,8 @@ async def run_job(context, job):
                 stable = 0
             previous = text
         element, text = await last_response(page, conf, job["prompt"], before)
+        if conf.get("strict") and element is None:
+            raise JobError("No apareció la respuesta del sitio.", await screenshot(page))
         files = await collect_images(page, element)
         if not text and not files:
             raise JobError("El sitio no devolvió respuesta a tiempo.", await screenshot(page))
