@@ -64,7 +64,7 @@ SERVICES = {
         "busy": ["[aria-label*='Stop']", "[aria-label*='Detener']"],
     },
     "notebook": {
-        "url": "https://notebooklm.google.com/",
+        "url": "https://notebook.google.com/",
         "input": ["textarea", "div[contenteditable='true']"],
         "response": [".to-user-container", "[class*='response']"],
         "busy": ["[aria-label*='Stop']", "[aria-label*='Detener']"],
@@ -157,8 +157,17 @@ async def text_after_prompt(page, prompt):
 
 
 async def selector_text(page, conf):
-    element = await first(page, conf["response"], timeout=1000)
-    return element, ((await element.inner_text()).strip() if element else "")
+    for selector in conf["response"]:
+        try:
+            matches = page.locator(selector)
+            for i in range(await matches.count() - 1, -1, -1):
+                element = matches.nth(i)
+                text = (await element.inner_text()).strip()
+                if text:
+                    return element, text
+        except Exception:
+            pass
+    return None, ""
 
 
 async def last_response(page, conf, prompt, before=""):
@@ -276,6 +285,12 @@ async def run_job(context, job):
     try:
         await page.goto(options.get("notebookUrl") or conf["url"], wait_until="domcontentloaded", timeout=60000)
         await asyncio.sleep(2)
+        if "accounts.google.com" in page.url:
+            account = page.locator("[data-identifier], [data-email]").first
+            if await account.count():
+                await account.click()
+                await page.wait_for_load_state("domcontentloaded")
+                await asyncio.sleep(4)
         for _ in range(2):  # cierra carteles emergentes (bienvenida, novedades) que tapan el cuadro
             await page.keyboard.press("Escape")
         box = await first(page, conf["input"], timeout=30000)
