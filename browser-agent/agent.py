@@ -50,7 +50,9 @@ SERVICES = {
     "grok": {
         "url": "https://grok.com/",
         "input": ["textarea", "div[contenteditable='true']"],
-        "response": ["[class*='response-content']", ".message-bubble"],
+        "response": ["[data-testid='assistant-message']", "[data-testid*='assistant']",
+                     "[role='article'][data-message-bubble]:not([data-testid='user-message'])",
+                     "[class*='response-content']"],
         "busy": ["button[aria-label*='Stop']", "button[aria-label*='Detener']"],
     },
     "meta": {
