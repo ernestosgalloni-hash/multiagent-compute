@@ -26,7 +26,7 @@ PROFILE = HOME / "profile"
 CONFIG = HOME / "config.json"
 POLL_SECONDS = 5
 # Subir este número con cada cambio del agente (y LATEST_AGENT_VERSION en el servidor).
-AGENT_VERSION = 5
+AGENT_VERSION = 6
 STATE_EVERY = 6 * 60 * 60
 MAX_WAIT_SECONDS = 300
 
@@ -407,6 +407,17 @@ async def serve():
         context = await open_browser(playwright, visible=False)
         api = await playwright.request.new_context()
         print("Agente de navegador listo. Servicios:", ", ".join(SERVICES))
+
+        async def heartbeat():
+            # Mientras trabaja en un pedido largo (p. ej. voz en Colab) sigue avisando que la PC está prendida.
+            while True:
+                await asyncio.sleep(60)
+                try:
+                    await api_post(api, "/browser/ping", {"version": AGENT_VERSION}, token)
+                except Exception:
+                    pass
+
+        asyncio.create_task(heartbeat())
         last_state = 0
         while True:
             if time.time() - last_state > STATE_EVERY:
