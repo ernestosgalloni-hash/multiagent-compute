@@ -26,7 +26,7 @@ PROFILE = HOME / "profile"
 CONFIG = HOME / "config.json"
 POLL_SECONDS = 5
 # Subir este número con cada cambio del agente (y LATEST_AGENT_VERSION en el servidor).
-AGENT_VERSION = 2
+AGENT_VERSION = 3
 STATE_EVERY = 6 * 60 * 60
 MAX_WAIT_SECONDS = 300
 
@@ -69,6 +69,7 @@ SERVICES = {
         "response": ["[data-role='assistant']", "[class*='assistant']"],
         "busy": ["[aria-label*='Stop']", "[aria-label*='Detener']"],
     },
+    "colab": {"url": "https://colab.research.google.com/", "input": [], "response": [], "busy": []},
     "notebook": {
         "url": "https://notebook.google.com/",
         "input": ["textarea", "div[contenteditable='true']"],
@@ -76,6 +77,9 @@ SERVICES = {
         "busy": ["[aria-label*='Stop']", "[aria-label*='Detener']"],
     },
 }
+COLAB_URL = "https://colab.research.google.com/github/ernestosgalloni-hash/multiagent-compute/blob/main/notebooks/voz.ipynb"
+COLAB_MAX_SECONDS = 40 * 60
+
 _extra = Path(__file__).with_name("services.json")
 if _extra.exists():
     for name, conf in json.loads(_extra.read_text(encoding="utf-8")).items():
@@ -289,7 +293,42 @@ async def screenshot(page):
         return []
 
 
+async def run_colab(context, job):
+    """Voz: abre el cuaderno de Colab con la cuenta de Google del agente, pone el ticket y lo ejecuta."""
+    ticket = (job.get("options") or {}).get("ticket", "")
+    page = await context.new_page()
+    try:
+        await page.goto(COLAB_URL, wait_until="domcontentloaded", timeout=90000)
+        await asyncio.sleep(8)
+        editor = page.locator(".cell.code .monaco-editor, .cell.code .CodeMirror").first
+        await editor.wait_for(timeout=60000)
+        await editor.click()
+        await page.keyboard.press("Control+A")
+        await page.keyboard.type('TICKET = "' + ticket + '"', delay=5)
+        await page.keyboard.press("Control+F9")  # ejecutar todo
+        start = time.time()
+        while time.time() - start < COLAB_MAX_SECONDS:
+            await asyncio.sleep(10)
+            for label in ("Ejecutar de todos modos", "Run anyway"):
+                try:
+                    button = page.get_by_role("button", name=label, exact=True)
+                    if await button.count() and await button.first.is_visible():
+                        await button.first.click(timeout=3000)
+                except Exception:
+                    pass
+            body = await page.inner_text("body")
+            if "MAC_DONE" in body:
+                return {"result": "Voz generada en Colab.", "files": []}
+            if "MAC_ERROR" in body:
+                raise JobError("Colab falló generando la voz.", await screenshot(page))
+        raise JobError("Colab tardó demasiado.", await screenshot(page))
+    finally:
+        await page.close()
+
+
 async def run_job(context, job):
+    if job["service"] == "colab":
+        return await run_colab(context, job)
     conf = SERVICES[job["service"]]
     options = job.get("options") or {}
     page = await context.new_page()
