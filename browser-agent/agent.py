@@ -25,6 +25,8 @@ HOME = Path(os.environ.get("MAC_HOME", Path.home() / ".multiagent-browser"))
 PROFILE = HOME / "profile"
 CONFIG = HOME / "config.json"
 POLL_SECONDS = 5
+# Subir este número con cada cambio del agente (y LATEST_AGENT_VERSION en el servidor).
+AGENT_VERSION = 2
 STATE_EVERY = 6 * 60 * 60
 MAX_WAIT_SECONDS = 300
 
@@ -200,6 +202,11 @@ UI_NOISE = re.compile(
 )
 
 
+LIMIT_TEXT = re.compile(r"límite de uso|limite de uso|usage limit|rate limit|alcanzaste el límite|"
+                        r"you've reached|has alcanzado el límite|try again later|inténtalo de nuevo más tarde",
+                        re.IGNORECASE)
+
+
 def clean(text):
     lines = [line for line in text.splitlines() if not UI_NOISE.search(line.strip())]
     return "\n".join(lines).strip()
@@ -333,6 +340,8 @@ async def run_job(context, job):
         if not text and not files:
             raise JobError("El sitio no devolvió respuesta a tiempo.", await screenshot(page))
         result = clean(text)
+        if LIMIT_TEXT.search(result) and len(result) < 400:
+            raise JobError("El servicio alcanzó el límite de su plan gratuito.", [])
         if not result and not files:
             raise JobError("La respuesta quedó vacía (solo había texto de la interfaz).", await screenshot(page))
         return {"result": result, "files": files}
@@ -363,7 +372,7 @@ async def serve():
                 except Exception as error:
                     print("No se pudo guardar la copia de sesiones:", error)
             try:
-                job = (await api_post(api, "/browser/next", {"services": list(SERVICES)}, token)).get("job")
+                job = (await api_post(api, "/browser/next", {"services": list(SERVICES), "version": AGENT_VERSION}, token)).get("job")
             except Exception as error:
                 print("Servidor no disponible:", error)
                 await asyncio.sleep(30)
