@@ -26,7 +26,7 @@ PROFILE = HOME / "profile"
 CONFIG = HOME / "config.json"
 POLL_SECONDS = 5
 # Subir este número con cada cambio del agente (y LATEST_AGENT_VERSION en el servidor).
-AGENT_VERSION = 8
+AGENT_VERSION = 9
 STATE_EVERY = 6 * 60 * 60
 MAX_WAIT_SECONDS = 300
 
@@ -107,7 +107,8 @@ def http(path, body=None, token=None):
         return json.loads(response.read())
 
 
-CONFIG_KEYS = {"url": str, "input": list, "response": list, "busy": list, "strict": bool, "modelPicker": list}
+CONFIG_KEYS = {"url": str, "input": list, "response": list, "busy": list, "strict": bool, "modelPicker": list,
+               "noise": list, "fullSize": list, "images": list, "errorText": list}
 
 
 def apply_site_config(config):
@@ -238,33 +239,83 @@ LIMIT_TEXT = re.compile(r"límite de uso|limite de uso|usage limit|rate limit|al
                         re.IGNORECASE)
 
 
-def clean(text):
-    lines = [line for line in text.splitlines() if not UI_NOISE.search(line.strip())]
+async def error_text(page, conf):
+    """Texto de negativa, cuota o sesión cerrada que muestre el sitio (patrones en la configuración)."""
+    patterns = (conf or {}).get("errorText") or []
+    if not patterns:
+        return ""
+    try:
+        body = await page.inner_text("body")
+    except Exception:
+        return ""
+    for pattern in patterns:
+        match = re.search(pattern, body, re.IGNORECASE)
+        if match:
+            start = max(0, match.start() - 150)
+            return body[start:match.end() + 250].strip()
+    return ""
+
+
+def clean(text, conf=None):
+    extra = [re.compile(p, re.IGNORECASE) for p in (conf or {}).get("noise", []) if isinstance(p, str)]
+    lines = [line for line in text.splitlines()
+             if not UI_NOISE.search(line.strip()) and not any(rx.search(line.strip()) for rx in extra)]
     return "\n".join(lines).strip()
 
 
-async def collect_images(page, element):
-    if element is None:
-        return []
-    return await element.evaluate("""async (root) => {
-        const out = [];
-        const media = [...root.querySelectorAll('img, video, video source')];
-        for (const el of media) {
-            const isVideo = el.tagName !== 'IMG';
-            if (!isVideo && (el.naturalWidth || 0) < 256) continue;
-            const src = el.currentSrc || el.src;
-            if (!src) continue;
-            try {
-                const blob = await (await fetch(src, {credentials: 'include'})).blob();
-                if (blob.size > 20000000) continue;
-                const data = await new Promise((ok) => { const r = new FileReader(); r.onload = () => ok(r.result); r.readAsDataURL(blob); });
-                const [head, b64] = String(data).split(',');
-                out.push({ mime: head.slice(5, head.indexOf(';')) || (isVideo ? 'video/mp4' : 'image/png'), base64: b64 });
-            } catch (e) {}
-            if (out.length >= 4) break;
-        }
-        return out;
-    }""")
+def full_size_url(url, conf):
+    """Reescribe la URL de una vista previa a la original (reglas en la configuración del servidor)."""
+    for rule in (conf or {}).get("fullSize", []):
+        if isinstance(rule, list) and len(rule) == 2:
+            url = re.sub(rule[0], rule[1], url)
+    return url
+
+
+async def media_sources(page, element, conf):
+    root = element if element is not None else page
+    selectors = (conf or {}).get("images") or ["img", "video", "video source"]
+    found = []
+    for selector in selectors:
+        try:
+            found += await root.locator(selector).evaluate_all("""(els) => els.map((e) => ({
+                src: e.currentSrc || e.src || '', video: e.tagName !== 'IMG',
+                w: e.naturalWidth || e.videoWidth || 0, h: e.naturalHeight || e.videoHeight || 0 }))""")
+        except Exception:
+            pass
+    seen, out = set(), []
+    for item in found:
+        if item["src"] and item["src"] not in seen and (item["video"] or max(item["w"], item["h"]) >= 200):
+            seen.add(item["src"])
+            out.append(item)
+    return out
+
+
+async def collect_images(page, element, conf=None, limit=8):
+    files = []
+    for item in (await media_sources(page, element, conf))[:limit]:
+        src = item["src"]
+        try:
+            if src.startswith("http"):
+                response = await page.context.request.get(full_size_url(src, conf), timeout=60000)
+                if not response.ok and full_size_url(src, conf) != src:
+                    response = await page.context.request.get(src, timeout=60000)
+                if not response.ok:
+                    continue
+                body = await response.body()
+                mime = response.headers.get("content-type", "").split(";")[0] or \
+                    ("video/mp4" if item["video"] else "image/png")
+            else:  # blob: o data: solo se leen desde la propia página
+                data = await page.evaluate("""async (src) => { const b = await (await fetch(src)).blob();
+                    return await new Promise((ok) => { const r = new FileReader(); r.onload = () => ok(r.result);
+                    r.readAsDataURL(b); }); }""", src)
+                head, b64 = str(data).split(",", 1)
+                files.append({"mime": head[5:head.index(";")] or "image/png", "base64": b64})
+                continue
+            if len(body) <= 20_000_000 and mime.split("/")[0] in ("image", "video"):
+                files.append({"mime": mime, "base64": base64.b64encode(body).decode()})
+        except Exception as error:
+            print("No pude bajar una imagen:", str(error)[:120])
+    return files
 
 
 SEND_BUTTONS = ["button[data-testid='send-button']", "button[aria-label*='Enviar']", "button[aria-label*='Send']",
@@ -359,15 +410,29 @@ async def run_colab(context, job):
         await page.close()
 
 
+THREAD_PAGES = {}
+
+
 async def run_job(context, job):
     if job["service"] == "colab":
         return await run_colab(context, job)
     conf = SERVICES[job["service"]]
     options = job.get("options") or {}
-    page = await context.new_page()
+    thread = options.get("thread")
+    # Lotes: los pedidos del mismo hilo siguen en el mismo chat (una sola pestaña).
+    for key in [k for k in THREAD_PAGES if k != thread]:
+        try:
+            await THREAD_PAGES.pop(key).close()
+        except Exception:
+            pass
+    reuse = bool(thread) and thread in THREAD_PAGES and not THREAD_PAGES[thread].is_closed()
+    page = THREAD_PAGES[thread] if reuse else await context.new_page()
+    if thread:
+        THREAD_PAGES[thread] = page
     try:
-        target = options.get("chatUrl") or options.get("notebookUrl") or conf["url"]
-        await page.goto(target, wait_until="domcontentloaded", timeout=60000)
+        if not reuse:
+            target = options.get("chatUrl") or options.get("notebookUrl") or conf["url"]
+            await page.goto(target, wait_until="domcontentloaded", timeout=60000)
         await asyncio.sleep(2)
         if options.get("model") and conf.get("modelPicker"):
             # Elige el modelo (p. ej. Haiku o Sonnet en claude.ai) antes de escribir.
@@ -409,9 +474,22 @@ async def run_job(context, job):
         await send_prompt(page, box, job["prompt"])
         await asyncio.sleep(3)
         previous, stable, start = None, 0, time.time()
+        previous_images, image_stable = -1, 0
         while time.time() - start < MAX_WAIT_SECONDS:
             await asyncio.sleep(2)
             element, text = await last_response(page, conf, job["prompt"], before)
+            if options.get("expectImages"):
+                count = len(await media_sources(page, element, conf))
+                if count and count == previous_images and not await busy(page, conf["busy"]):
+                    image_stable += 1
+                    if image_stable >= 3:
+                        break
+                else:
+                    image_stable = 0
+                previous_images = count
+                if await error_text(page, conf):
+                    break
+                continue
             if text and text == previous and not await busy(page, conf["busy"]):
                 stable += 1
                 finished = await copy_count(page) > copies_before + 1  # +1: el botón Copiar del propio pedido
@@ -423,12 +501,16 @@ async def run_job(context, job):
         element, text = await last_response(page, conf, job["prompt"], before)
         if conf.get("strict") and element is None:
             raise JobError("No apareció la respuesta del sitio.", await screenshot(page))
-        files = await collect_images(page, element)
+        files = await collect_images(page, element, conf)
+        problem = await error_text(page, conf)
         if not text and not files:
             raise JobError("El sitio no devolvió respuesta a tiempo.", await screenshot(page))
-        result = clean(text)
+        result = clean(text, conf)
         if LIMIT_TEXT.search(result) and len(result) < 400:
             raise JobError("El servicio alcanzó el límite de su plan gratuito.", [])
+        if options.get("expectImages") and not files:
+            raise JobError("No se generó ninguna imagen. Lo que respondió el sitio: " +
+                           ((problem or result or "(nada)")[:500]), await screenshot(page))
         if not result and not files:
             raise JobError("La respuesta quedó vacía (solo había texto de la interfaz).", await screenshot(page))
         return {"result": result, "files": files}
@@ -439,7 +521,8 @@ async def run_job(context, job):
             raise
         raise JobError(str(error).splitlines()[0][:300], await screenshot(page))
     finally:
-        await page.close()
+        if not thread:
+            await page.close()
 
 
 async def serve():
