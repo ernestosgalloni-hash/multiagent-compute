@@ -26,7 +26,7 @@ PROFILE = HOME / "profile"
 CONFIG = HOME / "config.json"
 POLL_SECONDS = 5
 # Subir este número con cada cambio del agente (y LATEST_AGENT_VERSION en el servidor).
-AGENT_VERSION = 4
+AGENT_VERSION = 5
 STATE_EVERY = 6 * 60 * 60
 MAX_WAIT_SECONDS = 300
 
@@ -311,11 +311,16 @@ async def run_colab(context, job):
             await asyncio.sleep(10)
             for label in ("Ejecutar de todos modos", "Run anyway"):
                 try:
-                    button = page.get_by_role("button", name=label, exact=True)
+                    button = page.get_by_text(label, exact=True)
                     if await button.count() and await button.first.is_visible():
                         await button.first.click(timeout=3000)
                 except Exception:
                     pass
+            page_text = await page.inner_text("body")
+            for blocker in ("Demasiadas sesiones", "Too many sessions", "No se puede conectar a un backend de GPU",
+                            "Cannot connect to GPU backend", "límites de uso de Colab", "usage limits in Colab"):
+                if blocker in page_text:
+                    raise JobError("Colab no disponible: " + blocker, await screenshot(page))
             # Solo las salidas de las celdas: el código del cuaderno también contiene estas palabras.
             body = "\n".join(await page.locator(".output").all_inner_texts())
             if "MAC_DONE" in body:
