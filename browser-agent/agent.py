@@ -26,7 +26,7 @@ PROFILE = HOME / "profile"
 CONFIG = HOME / "config.json"
 POLL_SECONDS = 5
 # Subir este número con cada cambio del agente (y LATEST_AGENT_VERSION en el servidor).
-AGENT_VERSION = 7
+AGENT_VERSION = 8
 STATE_EVERY = 6 * 60 * 60
 MAX_WAIT_SECONDS = 300
 
@@ -70,6 +70,15 @@ SERVICES = {
         "busy": ["[aria-label*='Stop']", "[aria-label*='Detener']"],
     },
     "colab": {"url": "https://colab.research.google.com/", "input": [], "response": [], "busy": []},
+    "claude": {
+        "url": "https://claude.ai/new",
+        "input": ["div.ProseMirror[contenteditable='true']", "[aria-label*='Claude'][contenteditable='true']",
+                  "div[contenteditable='true']"],
+        "response": ["div[data-is-streaming='false'] .font-claude-response", ".font-claude-response",
+                     ".font-claude-message", "[data-testid='assistant-message']"],
+        "busy": ["[data-is-streaming='true']", "button[aria-label*='Detener']", "button[aria-label*='Stop']"],
+        "strict": True,
+    },
     "notebook": {
         "url": "https://notebook.google.com/",
         "input": ["textarea", "div[contenteditable='true']"],
@@ -104,8 +113,12 @@ CONFIG_KEYS = {"url": str, "input": list, "response": list, "busy": list, "stric
 def apply_site_config(config):
     """Aplica selectores servidos por el servidor (solo datos: direcciones y selectores, nunca código)."""
     for name, conf in (config or {}).items():
-        if name not in SERVICES or not isinstance(conf, dict):
+        if not isinstance(conf, dict) or not re.fullmatch(r"[a-z0-9-]{2,30}", name):
             continue
+        if name not in SERVICES:
+            if not (isinstance(conf.get("url"), str) and conf["url"].startswith("https://")):
+                continue
+            SERVICES[name] = {"url": conf["url"], "input": [], "response": [], "busy": []}
         for key, kind in CONFIG_KEYS.items():
             value = conf.get(key)
             if isinstance(value, kind) and (kind is not list or all(isinstance(v, str) for v in value)):
@@ -353,7 +366,8 @@ async def run_job(context, job):
     options = job.get("options") or {}
     page = await context.new_page()
     try:
-        await page.goto(options.get("notebookUrl") or conf["url"], wait_until="domcontentloaded", timeout=60000)
+        target = options.get("chatUrl") or options.get("notebookUrl") or conf["url"]
+        await page.goto(target, wait_until="domcontentloaded", timeout=60000)
         await asyncio.sleep(2)
         if "accounts.google.com" in page.url:
             account = page.locator("[data-identifier], [data-email]").first
