@@ -120,7 +120,7 @@ jobs:
           done
           ffmpeg -loglevel error -y -f concat -safe 0 -i /tmp/list.txt -af loudnorm=I=-16 -b:a 160k /tmp/pub/completo.mp3
           git config user.name "multiagent-compute"; git config user.email "actions@users.noreply.github.com"
-          git fetch -q --depth 1 origin media && git checkout -q -B media FETCH_HEAD
+          git fetch -q --depth 1 origin media && git checkout -q -f -B media FETCH_HEAD
           mkdir -p "audio/$name" && cp /tmp/pub/* "audio/$name/"
           git add "audio/$name" && git commit -q -m "narración $name (cómputo público)" && git push -q origin media
           for s in $(seq 0 $(( ${{ needs.plan.outputs.total }} - 1 ))); do git push -q origin --delete "work/$name-$s" || true; done
