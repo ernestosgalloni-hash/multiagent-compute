@@ -26,7 +26,7 @@ PROFILE = HOME / "profile"
 CONFIG = HOME / "config.json"
 POLL_SECONDS = 5
 # Subir este número con cada cambio del agente (y LATEST_AGENT_VERSION en el servidor).
-AGENT_VERSION = 10
+AGENT_VERSION = 11
 STATE_EVERY = 6 * 60 * 60
 MAX_WAIT_SECONDS = 300
 
@@ -433,10 +433,12 @@ def safe_name(text, limit=50):
 
 def save_to_drive(job, files):
     """Guarda las imágenes en Drive (carpeta del proyecto) y devuelve solo sus rutas, sin subir los bytes."""
+    options = job.get("options") or {}
+    if not options.get("saveLocal"):
+        return None  # el servidor sube a Drive (o no hay carpeta de proyecto)
     root = drive_root()
     if root is None or not files:
         return None
-    options = job.get("options") or {}
     folder = root / safe_name(options.get("folder") or "general", 40)
     folder.mkdir(parents=True, exist_ok=True)
     stem = time.strftime("%Y%m%d-%H%M%S") + "-" + safe_name(job["prompt"], 40)
