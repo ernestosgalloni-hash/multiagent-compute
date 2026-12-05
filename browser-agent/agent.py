@@ -26,7 +26,7 @@ PROFILE = HOME / "profile"
 CONFIG = HOME / "config.json"
 POLL_SECONDS = 5
 # Subir este número con cada cambio del agente (y LATEST_AGENT_VERSION en el servidor).
-AGENT_VERSION = 11
+AGENT_VERSION = 12
 STATE_EVERY = 6 * 60 * 60
 MAX_WAIT_SECONDS = 300
 
@@ -108,7 +108,8 @@ def http(path, body=None, token=None):
 
 
 CONFIG_KEYS = {"url": str, "input": list, "response": list, "busy": list, "strict": bool, "modelPicker": list,
-               "noise": list, "fullSize": list, "images": list, "errorText": list}
+               "noise": list, "fullSize": list, "images": list, "errorText": list, "downloadButton": list,
+               "imageContainer": list}
 
 
 def apply_site_config(config):
@@ -146,7 +147,7 @@ async def open_browser(playwright, visible):
     args = ["--disable-blink-features=AutomationControlled"]
     if not visible:
         args.append("--window-position=-2400,-2400")  # fuera de la pantalla: no molesta
-    kwargs = dict(user_data_dir=str(PROFILE), headless=False, args=args,
+    kwargs = dict(user_data_dir=str(PROFILE), headless=False, args=args, accept_downloads=True,
                   ignore_default_args=["--enable-automation"], viewport={"width": 1280, "height": 900})
     try:
         return await playwright.chromium.launch_persistent_context(channel="chrome", **kwargs)
@@ -263,6 +264,9 @@ def clean(text, conf=None):
     return "\n".join(lines).strip()
 
 
+LAST_IMAGE_PROBLEMS = []
+
+
 def full_size_url(url, conf):
     """Reescribe la URL de una vista previa a la original (reglas en la configuración del servidor)."""
     for rule in (conf or {}).get("fullSize", []):
@@ -290,8 +294,55 @@ async def media_sources(page, element, conf):
     return out
 
 
+async def download_with_button(page, element, conf, limit=8):
+    """Usa el botón "Descargar" del sitio (Gemini): entrega la imagen original en tamaño completo."""
+    buttons = (conf or {}).get("downloadButton") or []
+    if not buttons:
+        return [], []
+    root = element if element is not None else page
+    containers = []
+    for selector in (conf or {}).get("imageContainer") or ["img"]:
+        try:
+            matches = root.locator(selector)
+            containers += [matches.nth(i) for i in range(await matches.count())]
+        except Exception:
+            pass
+    files, problems = [], []
+    for container in containers[:limit]:
+        try:
+            await container.scroll_into_view_if_needed(timeout=5000)
+            await container.hover(timeout=5000)
+            await asyncio.sleep(0.8)
+            button = None
+            scope = container.locator("xpath=ancestor-or-self::*[.//button][1]")
+            for selector in buttons:
+                candidate = scope.locator(selector)
+                if await candidate.count():
+                    button = candidate.first
+                    break
+            if button is None:
+                problems.append("sin botón de descarga")
+                continue
+            async with page.expect_download(timeout=90000) as info:
+                await button.click(timeout=5000)
+            download = await info.value
+            path = await download.path()
+            data = Path(path).read_bytes()
+            name = (download.suggested_filename or "").lower()
+            mime = "image/jpeg" if name.endswith((".jpg", ".jpeg")) else "image/webp" if name.endswith(".webp") \
+                else "video/mp4" if name.endswith(".mp4") else "image/png"
+            if 0 < len(data) <= 20_000_000:
+                files.append({"mime": mime, "base64": base64.b64encode(data).decode()})
+        except Exception as error:
+            problems.append("descarga: " + str(error).splitlines()[0][:100])
+    return files, problems
+
+
 async def collect_images(page, element, conf=None, limit=8):
-    files = []
+    files, problems = await download_with_button(page, element, conf, limit)
+    if files:
+        return files
+    LAST_IMAGE_PROBLEMS[:] = problems
     for item in (await media_sources(page, element, conf))[:limit]:
         src = item["src"]
         try:
@@ -314,7 +365,7 @@ async def collect_images(page, element, conf=None, limit=8):
             if len(body) <= 20_000_000 and mime.split("/")[0] in ("image", "video"):
                 files.append({"mime": mime, "base64": base64.b64encode(body).decode()})
         except Exception as error:
-            print("No pude bajar una imagen:", str(error)[:120])
+            LAST_IMAGE_PROBLEMS.append("red: " + str(error).splitlines()[0][:100])
     return files
 
 
@@ -551,6 +602,10 @@ async def run_job(context, job):
         if LIMIT_TEXT.search(result) and len(result) < 400:
             raise JobError("El servicio alcanzó el límite de su plan gratuito.", [])
         if options.get("expectImages") and not files:
+            seen = len(await media_sources(page, element, conf))
+            if seen:
+                raise JobError(f"Se vieron {seen} imágenes pero no se pudieron bajar: " +
+                               "; ".join(LAST_IMAGE_PROBLEMS[:4]), await screenshot(page))
             raise JobError("No se generó ninguna imagen. Lo que respondió el sitio: " +
                            ((problem or result or "(nada)")[:500]), await screenshot(page))
         if not result and not files:
@@ -659,6 +714,7 @@ async def cloud():
         except Exception:
             browser = await playwright.chromium.launch(headless=False)
         context = await browser.new_context(storage_state=state, viewport={"width": 1280, "height": 900},
+                                            accept_downloads=True,
                                             locale="es-AR", timezone_id="America/Argentina/Buenos_Aires")
         try:
             outcome = await run_job(context, job)
