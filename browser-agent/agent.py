@@ -26,7 +26,7 @@ PROFILE = HOME / "profile"
 CONFIG = HOME / "config.json"
 POLL_SECONDS = 5
 # Subir este número con cada cambio del agente (y LATEST_AGENT_VERSION en el servidor).
-AGENT_VERSION = 12
+AGENT_VERSION = 13
 STATE_EVERY = 6 * 60 * 60
 MAX_WAIT_SECONDS = 300
 
@@ -78,6 +78,22 @@ SERVICES = {
                      ".font-claude-message", "[data-testid='assistant-message']"],
         "busy": ["[data-is-streaming='true']", "button[aria-label*='Detener']", "button[aria-label*='Stop']"],
         "strict": True,
+        # Organizar chats y proyectos de claude.ai (el servidor puede corregir estas direcciones).
+        "admin": {
+            "home": "https://claude.ai/recents",
+            "orgs": "/api/organizations",
+            "chats": "/api/organizations/{org}/chat_conversations?limit=1000",
+            "chat": "/api/organizations/{org}/chat_conversations/{chat}",
+            "projects": "/api/organizations/{org}/projects?limit=500",
+            "createProject": [{"method": "POST", "path": "/api/organizations/{org}/projects",
+                               "body": {"name": "{name}", "description": "{description}", "is_private": True}}],
+            "move": [{"method": "POST", "path": "/api/organizations/{org}/chat_conversations/move_many",
+                      "body": {"conversation_uuids": ["{chat}"], "project_uuid": "{project}"}},
+                     {"method": "PUT", "path": "/api/organizations/{org}/chat_conversations/{chat}",
+                      "body": {"project_uuid": "{project}"}}],
+            "rename": [{"method": "PUT", "path": "/api/organizations/{org}/chat_conversations/{chat}",
+                        "body": {"name": "{name}"}}],
+        },
     },
     "notebook": {
         "url": "https://notebook.google.com/",
@@ -109,7 +125,7 @@ def http(path, body=None, token=None):
 
 CONFIG_KEYS = {"url": str, "input": list, "response": list, "busy": list, "strict": bool, "modelPicker": list,
                "noise": list, "fullSize": list, "images": list, "errorText": list, "downloadButton": list,
-               "imageContainer": list}
+               "imageContainer": list, "admin": dict}
 
 
 def apply_site_config(config):
@@ -506,9 +522,132 @@ def save_to_drive(job, files):
     return saved
 
 
+ADMIN_FETCH = """async ({method, path, body}) => {
+  const r = await fetch(path, {method, credentials: 'include',
+    headers: body ? {'content-type': 'application/json'} : {}, body: body ? JSON.stringify(body) : undefined});
+  const t = await r.text();
+  let data; try { data = JSON.parse(t); } catch (e) { data = t.slice(0, 300); }
+  return {status: r.status, data};
+}"""
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def fill_template(value, values):
+    if isinstance(value, str):
+        for key, text in values.items():
+            value = value.replace("{" + key + "}", str(text))
+        return value
+    if isinstance(value, list):
+        return [fill_template(v, values) for v in value]
+    if isinstance(value, dict):
+        return {k: fill_template(v, values) for k, v in value.items()}
+    return value
+
+
+async def run_claude_admin(context, job):
+    """Lista u organiza chats y proyectos de claude.ai con la sesión del usuario. Nunca borra nada."""
+    admin = SERVICES["claude"].get("admin") or {}
+    request = (job.get("options") or {}).get("claudeAdmin") or {}
+    page = await context.new_page()
+    try:
+        await page.goto(admin.get("home", "https://claude.ai/recents"), wait_until="domcontentloaded", timeout=60000)
+        await asyncio.sleep(3)
+
+        async def call(method, path, body=None):
+            if not path.startswith("/api/") or method not in ("GET", "POST", "PUT", "PATCH"):
+                raise JobError("Operación no permitida: " + method + " " + path, [])
+            return await page.evaluate(ADMIN_FETCH, {"method": method, "path": path, "body": body})
+
+        orgs = await call("GET", admin["orgs"])
+        if orgs["status"] != 200 or not isinstance(orgs["data"], list) or not orgs["data"]:
+            raise JobError("No pude leer la cuenta de claude.ai. ¿La sesión sigue iniciada?", await screenshot(page))
+        chosen = next((o for o in orgs["data"] if "chat" in (o.get("capabilities") or [])), orgs["data"][0])
+        org = chosen["uuid"]
+
+        async def get_list(key):
+            answer = await call("GET", fill_template(admin[key], {"org": org}))
+            if answer["status"] != 200:
+                raise JobError(f"claude.ai respondió {answer['status']} al leer {key}.", [])
+            data = answer["data"]
+            return data if isinstance(data, list) else (data.get("data") or data.get("items") or [])
+
+        projects = await get_list("projects")
+        by_name = {(p.get("name") or "").strip().lower(): p["uuid"] for p in projects if p.get("uuid")}
+
+        if request.get("action") == "list":
+            chats = await get_list("chats")
+            names = {p["uuid"]: p.get("name") for p in projects if p.get("uuid")}
+            chats.sort(key=lambda c: c.get("updated_at") or "", reverse=True)
+            offset, limit = int(request.get("offset") or 0), int(request.get("limit") or 300)
+            return {"result": json.dumps({
+                "projects": [{"id": p["uuid"], "name": p.get("name")} for p in projects if p.get("uuid")],
+                "totalChats": len(chats), "offset": offset,
+                "chatColumns": ["id", "title", "project", "updated"],
+                "chats": [[c.get("uuid"), (c.get("name") or "(sin título)")[:70],
+                           names.get(c.get("project_uuid")) or c.get("project_uuid"),
+                           (c.get("updated_at") or "")[:10]] for c in chats[offset:offset + limit]],
+            }, ensure_ascii=False), "files": []}
+
+        async def try_candidates(key, values):
+            last = None
+            for candidate in admin.get(key) or []:
+                answer = await call(candidate["method"], fill_template(candidate["path"], values),
+                                    fill_template(candidate.get("body"), values))
+                if 200 <= answer["status"] < 300:
+                    return True, answer["data"]
+                last = f"{answer['status']} {str(answer['data'])[:150]}"
+            return False, last
+
+        report = []
+        for change in (request.get("changes") or [])[:200]:
+            op = change.get("op")
+            try:
+                if op == "create_project":
+                    name = change["name"].strip()
+                    if name.lower() in by_name:
+                        report.append({"op": op, "name": name, "ok": True, "note": "ya existía"})
+                        continue
+                    ok, data = await try_candidates("createProject",
+                                                    {"org": org, "name": name, "description": change.get("description", "")})
+                    if ok and isinstance(data, dict) and data.get("uuid"):
+                        by_name[name.lower()] = data["uuid"]
+                    report.append({"op": op, "name": name, "ok": ok, **({} if ok else {"error": data})})
+                elif op == "move":
+                    project = change["project"].strip()
+                    project_id = project if UUID_RE.match(project) else by_name.get(project.lower())
+                    if not project_id:
+                        report.append({"op": op, "chat": change.get("chat"), "ok": False,
+                                       "error": "No existe el proyecto " + project})
+                        continue
+                    ok, data = await try_candidates("move", {"org": org, "chat": change["chat"], "project": project_id})
+                    if ok and admin.get("chat"):
+                        check = await call("GET", fill_template(admin["chat"], {"org": org, "chat": change["chat"]}))
+                        if isinstance(check["data"], dict) and "project_uuid" in check["data"]:
+                            ok = check["data"]["project_uuid"] == project_id
+                            data = None if ok else "el chat no quedó en el proyecto"
+                    report.append({"op": op, "chat": change["chat"], "project": project, "ok": ok,
+                                   **({} if ok else {"error": data})})
+                elif op == "rename":
+                    ok, data = await try_candidates("rename", {"org": org, "chat": change["chat"],
+                                                               "name": change["name"].strip()})
+                    report.append({"op": op, "chat": change["chat"], "name": change["name"], "ok": ok,
+                                   **({} if ok else {"error": data})})
+                else:
+                    report.append({"op": op, "ok": False, "error": "operación desconocida"})
+            except JobError:
+                raise
+            except Exception as error:
+                report.append({"op": op, "ok": False, "error": str(error)[:200]})
+        return {"result": json.dumps({"changes": report}, ensure_ascii=False), "files": []}
+    finally:
+        await page.close()
+
+
 async def run_job(context, job):
     if job["service"] == "colab":
         return await run_colab(context, job)
+    if job["service"] == "claude" and (job.get("options") or {}).get("claudeAdmin"):
+        return await run_claude_admin(context, job)
     conf = SERVICES[job["service"]]
     options = job.get("options") or {}
     thread = options.get("thread")
