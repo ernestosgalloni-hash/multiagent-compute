@@ -12,6 +12,7 @@ Uso:
 """
 import asyncio
 import base64
+import hashlib
 import json
 import re
 import os
@@ -26,7 +27,7 @@ PROFILE = HOME / "profile"
 CONFIG = HOME / "config.json"
 POLL_SECONDS = 5
 # Subir este número con cada cambio del agente (y LATEST_AGENT_VERSION en el servidor).
-AGENT_VERSION = 13
+AGENT_VERSION = 14
 STATE_EVERY = 6 * 60 * 60
 MAX_WAIT_SECONDS = 300
 
@@ -354,7 +355,7 @@ async def download_with_button(page, element, conf, limit=8):
     return files, problems
 
 
-async def collect_images(page, element, conf=None, limit=8):
+async def _collect_images(page, element, conf=None, limit=8):
     files, problems = await download_with_button(page, element, conf, limit)
     if files:
         return files
@@ -542,6 +543,17 @@ def fill_template(value, values):
     if isinstance(value, dict):
         return {k: fill_template(v, values) for k, v in value.items()}
     return value
+
+
+async def collect_images(page, element, conf=None, limit=8):
+    """Igual que _collect_images pero sin repetidas (un mismo archivo bajado dos veces)."""
+    seen, unique = set(), []
+    for f in await _collect_images(page, element, conf, limit):
+        key = hashlib.sha256(f["base64"].encode()).hexdigest()
+        if key not in seen:
+            seen.add(key)
+            unique.append(f)
+    return unique
 
 
 async def run_claude_admin(context, job):
