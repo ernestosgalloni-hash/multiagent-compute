@@ -18,6 +18,7 @@ import re
 import os
 import sys
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -27,7 +28,7 @@ PROFILE = HOME / "profile"
 CONFIG = HOME / "config.json"
 POLL_SECONDS = 5
 # Subir este número con cada cambio del agente (y LATEST_AGENT_VERSION en el servidor).
-AGENT_VERSION = 14
+AGENT_VERSION = 15
 STATE_EVERY = 6 * 60 * 60
 MAX_WAIT_SECONDS = 300
 
@@ -146,11 +147,50 @@ def apply_site_config(config):
 
 async def api_post(api, path, body, token):
     # La red de Playwright trae sus propios certificados: evita errores SSL de Python en Windows.
-    response = await api.post(SERVER + path, data=body,
-                              headers={"authorization": "Bearer " + token}, timeout=60000)
-    if not response.ok:
-        raise RuntimeError("HTTP " + str(response.status) + ": " + (await response.text())[:200])
-    return await response.json()
+    # Reintenta si Cloudflare responde 5xx o se corta la red (ráfagas de muchos pedidos).
+    for attempt in range(5):
+        try:
+            response = await api.post(SERVER + path, data=body,
+                                      headers={"authorization": "Bearer " + token}, timeout=60000)
+        except Exception:
+            if attempt == 4:
+                raise
+            await asyncio.sleep(5 * (attempt + 1))
+            continue
+        if response.status >= 500 and attempt < 4:
+            await asyncio.sleep(5 * (attempt + 1))
+            continue
+        if not response.ok:
+            raise RuntimeError("HTTP " + str(response.status) + ": " + (await response.text())[:200])
+        return await response.json()
+
+
+async def upload_files(api, job_id, files, headers):
+    """Sube cada imagen sola y en binario (el servidor la pasa a Drive sin leerla entera).
+    Devuelve las que no se pudieron subir, para mandarlas por el camino viejo."""
+    left = []
+    for n, f in enumerate(files or [], start=1):
+        if not f.get("base64"):
+            left.append(f)
+            continue
+        body = base64.b64decode(f["base64"])
+        url = SERVER + "/browser/upload?job=" + job_id + "&n=" + str(n) + "&mime=" + urllib.parse.quote(f["mime"])
+        sent = False
+        for attempt in range(4):
+            try:
+                response = await api.post(url, data=body, headers={**headers, "content-type": f["mime"]},
+                                          timeout=180000)
+                if response.ok:
+                    sent = True
+                    break
+                if response.status < 500:
+                    break
+            except Exception:
+                pass
+            await asyncio.sleep(5 * (attempt + 1))
+        if not sent:
+            left.append(f)
+    return left
 
 
 def load_token():
@@ -824,6 +864,9 @@ async def serve():
                         in_drive = None
                     if in_drive:
                         outcome = {**outcome, "files": in_drive}
+                    else:
+                        outcome = {**outcome, "files": await upload_files(
+                            api, job["id"], outcome.get("files"), {"authorization": "Bearer " + token})}
                     await api_post(api, "/browser/complete", {"id": job["id"], **outcome}, token)
                     break
                 except Exception as error:
@@ -869,6 +912,7 @@ async def cloud():
                                             locale="es-AR", timezone_id="America/Argentina/Buenos_Aires")
         try:
             outcome = await run_job(context, job)
+            outcome = {**outcome, "files": await upload_files(api, job["id"], outcome.get("files"), {"x-ticket": ticket})}
             await api.post(SERVER + "/browser/cloud/complete", data={"ticket": ticket, **outcome}, timeout=60000)
         except Exception as error:
             await api.post(SERVER + "/browser/cloud/complete",
