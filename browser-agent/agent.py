@@ -28,7 +28,7 @@ PROFILE = HOME / "profile"
 CONFIG = HOME / "config.json"
 POLL_SECONDS = 5
 # Subir este número con cada cambio del agente (y LATEST_AGENT_VERSION en el servidor).
-AGENT_VERSION = 15
+AGENT_VERSION = 16
 STATE_EVERY = 6 * 60 * 60
 MAX_WAIT_SECONDS = 300
 
@@ -127,7 +127,8 @@ def http(path, body=None, token=None):
 
 CONFIG_KEYS = {"url": str, "input": list, "response": list, "busy": list, "strict": bool, "modelPicker": list,
                "noise": list, "fullSize": list, "images": list, "errorText": list, "downloadButton": list,
-               "imageContainer": list, "admin": dict}
+               "imageContainer": list, "admin": dict,
+               "moreButton": list, "downloadMenuItem": list}
 
 
 def apply_site_config(config):
@@ -322,6 +323,7 @@ def clean(text, conf=None):
 
 
 LAST_IMAGE_PROBLEMS = []
+LOW_RES_PREVIEWS = []  # capturas de baja resolución, solo para diagnóstico
 
 
 def full_size_url(url, conf):
@@ -351,78 +353,203 @@ async def media_sources(page, element, conf):
     return out
 
 
-async def download_with_button(page, element, conf, limit=8):
-    """Usa el botón "Descargar" del sitio (Gemini): entrega la imagen original en tamaño completo."""
-    buttons = (conf or {}).get("downloadButton") or []
-    if not buttons:
-        return [], []
-    root = element if element is not None else page
-    containers = []
+DOWNLOAD_RE = re.compile(r"descargar|download", re.IGNORECASE)
+FULL_SIZE_RE = re.compile(r"tama[nñ]o completo|full.?size|original|alta resoluci[oó]n|high.?res", re.IGNORECASE)
+MIN_FULL_SIDE = 1000  # una vista previa (p. ej. 286x512) no sirve: se pide la imagen original
+
+
+async def image_containers(root, conf, limit):
+    """Una entrada por imagen (sin repetir la misma con varios selectores): (locator, src, ancho, alto)."""
+    out, seen = [], set()
     for selector in (conf or {}).get("imageContainer") or ["img"]:
         try:
             matches = root.locator(selector)
-            containers += [matches.nth(i) for i in range(await matches.count())]
+            for i in range(await matches.count()):
+                loc = matches.nth(i)
+                info = await loc.evaluate("""(e) => { const i = e.tagName === 'IMG' ? e : e.querySelector('img');
+                    return i ? {src: i.currentSrc || i.src || '', w: i.naturalWidth || 0, h: i.naturalHeight || 0}
+                             : {src: '', w: 0, h: 0}; }""")
+                if not info["src"] or info["src"] in seen or max(info["w"], info["h"]) < 200:
+                    continue
+                seen.add(info["src"])
+                out.append((loc, info["src"], info["w"], info["h"]))
         except Exception:
             pass
-    files, problems = [], []
-    for container in containers[:limit]:
-        try:
-            await container.scroll_into_view_if_needed(timeout=5000)
-            await container.hover(timeout=5000)
-            await asyncio.sleep(0.8)
-            button = None
-            scope = container.locator("xpath=ancestor-or-self::*[.//button][1]")
-            for selector in buttons:
+    return out[:limit]
+
+
+async def labels_near(locator, levels=6):
+    """Textos/aria-label de los botones cercanos a la imagen (para el diagnóstico)."""
+    try:
+        return await locator.locator(f"xpath=ancestor-or-self::*[{levels}]").first.locator(
+            "button, [role=button], [role=menuitem]").evaluate_all(
+            """(els) => [...new Set(els.map((e) => (e.getAttribute('aria-label') || e.getAttribute('data-test-id') ||
+                e.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 40)).filter(Boolean))].slice(0, 12)""")
+    except Exception:
+        return []
+
+
+async def nearest(locator, selectors, levels=8):
+    """Busca el primer botón que coincida subiendo por los ancestros de la imagen (no solo el más cercano)."""
+    for level in range(1, levels + 1):
+        scope = locator.locator(f"xpath=ancestor-or-self::*[{level}]").first
+        for selector in selectors:
+            try:
                 candidate = scope.locator(selector)
                 if await candidate.count():
-                    button = candidate.first
-                    break
-            if button is None:
-                problems.append("sin botón de descarga")
-                continue
-            async with page.expect_download(timeout=90000) as info:
-                await button.click(timeout=5000)
-            download = await info.value
-            path = await download.path()
-            data = Path(path).read_bytes()
-            name = (download.suggested_filename or "").lower()
-            mime = "image/jpeg" if name.endswith((".jpg", ".jpeg")) else "image/webp" if name.endswith(".webp") \
-                else "video/mp4" if name.endswith(".mp4") else "image/png"
-            if 0 < len(data) <= 20_000_000:
-                files.append({"mime": mime, "base64": base64.b64encode(data).decode()})
+                    return candidate.first
+            except Exception:
+                pass
+    return None
+
+
+async def page_menu_download(page, conf):
+    """Opción "Descargar" de un menú abierto (los menús se dibujan fuera de la respuesta, en toda la página)."""
+    for selector in (conf or {}).get("downloadMenuItem") or []:
+        candidate = page.locator(selector)
+        if await candidate.count():
+            return candidate.first
+    for role in ("menuitem", "button"):
+        candidate = page.get_by_role(role, name=DOWNLOAD_RE)
+        if await candidate.count():
+            return candidate.last
+    return None
+
+
+async def click_for_download(page, target, timeout=30000):
+    """Hace clic y espera el archivo; si aparece un submenú de tamaños, elige el tamaño completo."""
+    try:
+        async with page.expect_download(timeout=timeout) as info:
+            await target.click(timeout=5000)
+            await asyncio.sleep(1.5)
+            sizes = page.get_by_role("menuitem", name=FULL_SIZE_RE)
+            if await sizes.count():
+                await sizes.first.click(timeout=5000)
+        return await info.value
+    except Exception:
+        return None
+
+
+async def read_download(download):
+    data = Path(await download.path()).read_bytes()
+    name = (download.suggested_filename or "").lower()
+    mime = "image/jpeg" if name.endswith((".jpg", ".jpeg")) else "image/webp" if name.endswith(".webp") \
+        else "video/mp4" if name.endswith(".mp4") else "image/png"
+    return {"mime": mime, "base64": base64.b64encode(data).decode()} if 0 < len(data) <= 20_000_000 else None
+
+
+async def download_one(page, loc, conf):
+    """Prueba, en orden: botón Descargar cerca de la imagen, menú "…" de la imagen, visor ampliado."""
+    await loc.scroll_into_view_if_needed(timeout=5000)
+    await loc.hover(timeout=5000)
+    await asyncio.sleep(0.8)
+    tried = []
+    button = await nearest(loc, (conf or {}).get("downloadButton") or [])
+    if button is not None:
+        download = await click_for_download(page, button)
+        if download:
+            return await read_download(download), "botón"
+        tried.append("botón cercano sin archivo")
+    more = await nearest(loc, (conf or {}).get("moreButton") or [])
+    if more is not None:
+        try:
+            await more.click(timeout=5000)
+            await asyncio.sleep(1)
+            item = await page_menu_download(page, conf)
+            if item is not None:
+                download = await click_for_download(page, item)
+                if download:
+                    return await read_download(download), "menú"
+                tried.append("menú: opción Descargar sin archivo")
+            else:
+                tried.append("menú abierto sin opción Descargar")
         except Exception as error:
-            problems.append("descarga: " + str(error).splitlines()[0][:100])
-    return files, problems
+            tried.append("menú: " + str(error).splitlines()[0][:60])
+        await page.keyboard.press("Escape")
+    try:  # visor ampliado: clic en la imagen y buscar Descargar en toda la página
+        await loc.click(timeout=5000)
+        await asyncio.sleep(1.5)
+        target = await page_menu_download(page, conf)
+        if target is None:
+            for selector in (conf or {}).get("downloadButton") or []:
+                candidate = page.locator(selector)
+                if await candidate.count():
+                    target = candidate.last
+                    break
+        if target is not None:
+            download = await click_for_download(page, target)
+            await page.keyboard.press("Escape")
+            if download:
+                return await read_download(download), "visor"
+            tried.append("visor: Descargar sin archivo")
+        else:
+            tried.append("visor sin Descargar")
+            await page.keyboard.press("Escape")
+    except Exception as error:
+        tried.append("visor: " + str(error).splitlines()[0][:60])
+    return None, "; ".join(tried) or "sin botón ni menú de descarga"
+
+
+async def canvas_copy(page, src):
+    """Plan C: copia la imagen ya cargada a un canvas en su tamaño natural."""
+    return await page.evaluate("""(src) => { const img = [...document.images].find((i) => (i.currentSrc || i.src) === src);
+        if (!img) throw new Error('imagen no encontrada');
+        const c = document.createElement('canvas'); c.width = img.naturalWidth; c.height = img.naturalHeight;
+        c.getContext('2d').drawImage(img, 0, 0);
+        return {data: c.toDataURL('image/png'), w: c.width, h: c.height}; }""", src)
 
 
 async def _collect_images(page, element, conf=None, limit=8):
-    files, problems = await download_with_button(page, element, conf, limit)
-    if files:
-        return files
-    LAST_IMAGE_PROBLEMS[:] = problems
-    for item in (await media_sources(page, element, conf))[:limit]:
-        src = item["src"]
-        try:
+    root = element if element is not None else page
+    files, problems = [], []
+    LOW_RES_PREVIEWS[:] = []
+    for loc, src, w, h in await image_containers(root, conf, limit):
+        scheme = src.split(":", 1)[0] if ":" in src[:8] else "?"
+        detail = f"[{scheme}, {w}x{h}, botones: {', '.join(await labels_near(loc)) or 'ninguno'}]"
+        got, how = None, ""
+        if (conf or {}).get("downloadButton") or (conf or {}).get("moreButton"):
+            try:
+                got, how = await download_one(page, loc, conf)
+            except Exception as error:
+                how = "descarga: " + str(error).splitlines()[0][:80]
+        if got:
+            files.append(got)
+            continue
+        reasons = [how]
+        try:  # plan B: pedir el archivo por la red (http) o desde la página (blob:/data:)
             if src.startswith("http"):
                 response = await page.context.request.get(full_size_url(src, conf), timeout=60000)
                 if not response.ok and full_size_url(src, conf) != src:
                     response = await page.context.request.get(src, timeout=60000)
-                if not response.ok:
+                if response.ok:
+                    files.append({"mime": response.headers.get("content-type", "").split(";")[0] or "image/png",
+                                  "base64": base64.b64encode(await response.body()).decode()})
                     continue
-                body = await response.body()
-                mime = response.headers.get("content-type", "").split(";")[0] or \
-                    ("video/mp4" if item["video"] else "image/png")
-            else:  # blob: o data: solo se leen desde la propia página
+                reasons.append(f"red: HTTP {response.status}")
+            else:
                 data = await page.evaluate("""async (src) => { const b = await (await fetch(src)).blob();
                     return await new Promise((ok) => { const r = new FileReader(); r.onload = () => ok(r.result);
                     r.readAsDataURL(b); }); }""", src)
                 head, b64 = str(data).split(",", 1)
                 files.append({"mime": head[5:head.index(";")] or "image/png", "base64": b64})
                 continue
-            if len(body) <= 20_000_000 and mime.split("/")[0] in ("image", "video"):
-                files.append({"mime": mime, "base64": base64.b64encode(body).decode()})
         except Exception as error:
-            LAST_IMAGE_PROBLEMS.append("red: " + str(error).splitlines()[0][:100])
+            reasons.append("red: " + str(error).splitlines()[0][:80])
+        try:  # plan C: canvas en tamaño natural (solo vale si no es una vista previa)
+            copy = await canvas_copy(page, src)
+            if max(copy["w"], copy["h"]) >= MIN_FULL_SIDE:
+                files.append({"mime": "image/png", "base64": copy["data"].split(",", 1)[1]})
+                continue
+            reasons.append(f"canvas: solo vista previa {copy['w']}x{copy['h']}")
+        except Exception as error:
+            reasons.append("canvas: " + str(error).splitlines()[0][:80])
+        try:  # último recurso: captura del elemento, solo para diagnóstico (no se da por buena)
+            shot = await loc.screenshot(timeout=10000)
+            LOW_RES_PREVIEWS.append({"mime": "image/png", "base64": base64.b64encode(shot).decode()})
+        except Exception:
+            pass
+        problems.append(" / ".join(r for r in reasons if r) + " " + detail)
+    LAST_IMAGE_PROBLEMS[:] = problems
     return files
 
 
@@ -753,6 +880,24 @@ async def run_job(context, job):
         if box is None:
             raise JobError("No encontré dónde escribir. ¿La sesión de " + job["service"] + " sigue iniciada?",
                            await screenshot(page))
+        if options.get("downloadOnly"):
+            # Reintento de la descarga en un chat que ya tiene la imagen: no se genera de nuevo.
+            await asyncio.sleep(4)
+            element = None
+            for selector in conf["response"]:
+                matches = page.locator(selector)
+                for i in range(await matches.count() - 1, -1, -1):
+                    if await media_sources(page, matches.nth(i), conf):
+                        element = matches.nth(i)
+                        break
+                if element is not None:
+                    break
+            files = await collect_images(page, element, conf)
+            if not files:
+                raise JobError("No pude bajar la imagen del chat: " + ("; ".join(LAST_IMAGE_PROBLEMS[:4]) or
+                               "no hay imágenes en ese chat") + " | chat: " + page.url,
+                               LOW_RES_PREVIEWS[:2] + await screenshot(page))
+            return {"result": "Imagen recuperada del chat.", "files": files, "chatUrl": page.url}
         copies_before = await copy_count(page)
         _, before = await selector_text(page, conf)
         await send_prompt(page, box, job["prompt"])
@@ -796,12 +941,14 @@ async def run_job(context, job):
             seen = len(await media_sources(page, element, conf))
             if seen:
                 raise JobError(f"Se vieron {seen} imágenes pero no se pudieron bajar: " +
-                               "; ".join(LAST_IMAGE_PROBLEMS[:4]), await screenshot(page))
+                               "; ".join(LAST_IMAGE_PROBLEMS[:4]) + " | chat: " + page.url +
+                               " (reintentar con downloadOnly=true y ese chatUrl)",
+                               LOW_RES_PREVIEWS[:2] + await screenshot(page))
             raise JobError("No se generó ninguna imagen. Lo que respondió el sitio: " +
                            ((problem or result or "(nada)")[:500]), await screenshot(page))
         if not result and not files:
             raise JobError("La respuesta quedó vacía (solo había texto de la interfaz).", await screenshot(page))
-        return {"result": result, "files": files}
+        return {"result": result, "files": files, "chatUrl": page.url}
     except JobError:
         raise
     except Exception as error:
